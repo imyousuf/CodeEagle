@@ -103,7 +103,8 @@ func MainWorktreeRoot(path string) (string, error) {
 }
 
 // ResolveReadBranches is the checked entry point used by database opens.
-// Dirty scopes are isolated now; sparse masking arrives with p3-layers.
+// Until p3-layers supplies sparse manifests, dirty edits share the committed
+// scope. Selecting a fresh dirty scope here would force a full copy on save.
 func ResolveReadBranches(paths []string) (string, []string, error) {
 	if len(paths) == 0 {
 		return "default", []string{"default", "main"}, nil
@@ -116,22 +117,12 @@ func ResolveReadBranches(paths []string) (string, []string, error) {
 		return "", nil, err
 	}
 	base := id.CommittedScope()
-	scope := base
-	reads := []string{}
-	changed, deleted, err := GetWorkingTreeChanges(id.Root)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(changed)+len(deleted) > 0 {
-		scope = id.DirtyScope()
-		reads = append(reads, scope)
-	}
-	reads = append(reads, base)
+	reads := []string{base}
 	def := DetectDefaultBranch(paths)
 	if def != base {
 		reads = append(reads, def)
 	}
-	return scope, reads, nil
+	return base, reads, nil
 }
 
 // LiveWorktreeScopes uses NUL records, preserving spaces/newlines in roots.

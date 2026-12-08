@@ -2,12 +2,12 @@ package indexer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -140,95 +140,67 @@ func syncGitRepo(ctx context.Context, idx *Indexer, repoPath string, state *Sync
 	if err != nil {
 		return fmt.Errorf("get HEAD: %w", err)
 	}
-
 	bs := state.GetBranchState(branch)
 	bs.RepositoryID = identity.RepositoryID
-	idx.mu.Lock()
-	errorsBefore := len(idx.errors)
-	idx.mu.Unlock()
-	var failures []error
-
-	if bs.LastCommit == "" || full {
-		// Full re-index.
-		if idx.verbose {
-			idx.log("Full index of %s (HEAD: %s, branch: %s)", repoPath, currentHEAD[:min(12, len(currentHEAD))], branch)
+	attempted := map[string]bool{}
+	// Retry old failures before considering newer commits or dirty paths.
+	for _, rel := range bs.RetryPaths {
+		if err := syncGitPath(ctx, idx, repoPath, rel, attempted); err != nil {
+			return err
 		}
+	}
+	walk := func() error {
 		if err := idx.IndexDirectory(ctx, repoPath); err != nil {
 			return err
 		}
-	} else if bs.LastCommit == currentHEAD {
-		// HEAD has not moved, but the working tree may still have changed.
-		// Skipping here was wrong: a file is usually written long before it
-		// is committed, and often never is, so an index that only moves with
-		// HEAD is stale for exactly as long as someone is working. It also
-		// made the worker useless on git-backed projects -- it fires on a
-		// file event, and every sync it triggered did nothing.
-	} else {
-		// Diff-aware incremental sync.
+		markWalkAttempts(idx, attempted)
+		return nil
+	}
+	if bs.LastCommit == "" || full {
+		if idx.verbose {
+			idx.log("Full index of %s (HEAD: %s, branch: %s)", repoPath, currentHEAD[:min(12, len(currentHEAD))], branch)
+		}
+		if err := walk(); err != nil {
+			return err
+		}
+	} else if bs.LastCommit != currentHEAD {
 		added, modified, deleted, err := gitutil.GetChangedFilesSince(repoPath, bs.LastCommit)
 		if err != nil {
-			// If diff fails (e.g. force push), fall back to full index.
 			if idx.verbose {
 				idx.log("Diff failed (%v), falling back to full index of %s", err, repoPath)
 			}
-			if err := idx.IndexDirectory(ctx, repoPath); err != nil {
+			if err := walk(); err != nil {
 				return err
 			}
 		} else {
 			if idx.verbose {
-				idx.log("Incremental sync of %s: %d added, %d modified, %d deleted",
-					repoPath, len(added), len(modified), len(deleted))
+				idx.log("Incremental sync of %s: %d added, %d modified, %d deleted", repoPath, len(added), len(modified), len(deleted))
 			}
-
-			// Delete nodes for deleted files.
-			// Git diff returns relative paths — use them directly since the graph
-			// now stores relative paths.
-			for _, relPath := range deleted {
-				if err := idx.Store().DeleteByFile(ctx, idx.toRelativePath(filepath.Join(repoPath, relPath))); err != nil {
-					idx.log("Warning: delete by file %s: %v", relPath, err)
-					failures = append(failures, err)
-				}
-			}
-
-			// Re-index added and modified files with current sync time.
-			syncTime := time.Now()
-			for _, relPath := range append(added, modified...) {
-				absPath := filepath.Join(repoPath, relPath)
-				// A changed file the configuration leaves out is not indexed
-				// because it was committed: the walk of a full index skips
-				// it, and a diff must agree.
-				if idx.matcher.MatchFile(absPath) {
-					continue
-				}
-				if err := idx.IndexFileWithTimestamp(ctx, absPath, syncTime); err != nil {
-					idx.log("Warning: index file %s: %v", absPath, err)
-					failures = append(failures, err)
+			// Read the current checkout: a committed deletion may already have an
+			// uncommitted replacement at the same path.
+			for _, paths := range [][]string{deleted, added, modified} {
+				for _, rel := range paths {
+					if err := syncGitPath(ctx, idx, repoPath, rel, attempted); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
-
-	if err := syncWorkingTree(ctx, idx, repoPath, bs.WorkingTreePaths...); err != nil {
+	if err := syncWorkingTree(ctx, idx, repoPath, attempted, bs.WorkingTreePaths...); err != nil {
 		return err
 	}
 	changed, deleted, err := gitutil.GetWorkingTreeChanges(repoPath)
 	if err != nil {
 		return err
 	}
-	idx.mu.Lock()
-	errorsAfter := len(idx.errors)
-	idx.mu.Unlock()
-	if errorsAfter > errorsBefore {
-		failures = append(failures, fmt.Errorf("%d files failed indexing", errorsAfter-errorsBefore))
-	}
-	if err := errors.Join(failures...); err != nil {
-		return err
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	bs.RetryPaths = repositoryRetryPaths(idx, repoPath)
 	bs.LastCommit = currentHEAD
-	bs.WorkingTreePaths = append(changed, deleted...)
+	bs.WorkingTreePaths = append(append([]string(nil), changed...), deleted...)
+	sort.Strings(bs.WorkingTreePaths)
 	bs.Timestamp = time.Now()
 	return nil
 }
@@ -240,7 +212,7 @@ func syncGitRepo(ctx context.Context, idx *Indexer, repoPath string, state *Sync
 // what the database recorded, but here git has already told us precisely what
 // differs, and re-reading a handful of named files costs less than the walk
 // that answering the same question by mtime would need.
-func syncWorkingTree(ctx context.Context, idx *Indexer, repoPath string, previous ...string) error {
+func syncWorkingTree(ctx context.Context, idx *Indexer, repoPath string, attempted map[string]bool, previous ...string) error {
 	changed, deleted, err := gitutil.GetWorkingTreeChanges(repoPath)
 	if err != nil {
 		return fmt.Errorf("read working tree of %s: %w", repoPath, err)
@@ -252,48 +224,14 @@ func syncWorkingTree(ctx context.Context, idx *Indexer, repoPath string, previou
 		}
 		return nil
 	}
-
 	if idx.verbose || idx.showProgress {
 		idx.log("Working tree of %s: %d changed, %d deleted", repoPath, len(changed), len(deleted))
 	}
-
-	for _, relPath := range deleted {
-		if err := idx.Store().DeleteByFile(ctx, idx.toRelativePath(filepath.Join(repoPath, relPath))); err != nil {
-			return fmt.Errorf("delete by file %s: %w", relPath, err)
-		}
-	}
-
-	syncTime := time.Now()
-	seen := map[string]bool{}
-	for _, relPath := range changed {
-		if seen[relPath] {
-			continue
-		}
-		seen[relPath] = true
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		absPath := filepath.Join(repoPath, relPath)
-		// git reports a path that may since have been removed again, and a
-		// directory when a whole tree is untracked; neither is indexable.
-		info, err := os.Stat(absPath)
-		if os.IsNotExist(err) {
-			if err := idx.Store().DeleteByFile(ctx, idx.toRelativePath(absPath)); err != nil {
+	for _, paths := range [][]string{deleted, changed} {
+		for _, rel := range paths {
+			if err := syncGitPath(ctx, idx, repoPath, rel, attempted); err != nil {
 				return err
 			}
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if info.IsDir() || idx.matcher.MatchFile(absPath) {
-			continue
-		}
-		if err := idx.IndexFileWithTimestamp(ctx, absPath, syncTime); err != nil {
-			return fmt.Errorf("index file %s: %w", absPath, err)
 		}
 	}
 	return nil

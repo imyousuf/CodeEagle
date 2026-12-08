@@ -2,70 +2,57 @@ package indexer
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
-	"github.com/imyousuf/CodeEagle/internal/parser"
-	"github.com/imyousuf/CodeEagle/internal/parser/golang"
 	"github.com/imyousuf/CodeEagle/internal/testutil/synthrepo"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
-func identityIndexer(t *testing.T, root string, store graph.Store) *Indexer {
-	t.Helper()
-	reg := parser.NewRegistry()
-	reg.Register(golang.NewParser())
-	return NewIndexer(IndexerConfig{GraphStore: store, ParserRegistry: reg, RepoRoots: []string{root}, Logger: func(string, ...any) {}})
-}
-
-func TestFailedFileDoesNotAdvanceCommit(t *testing.T) {
+func TestDirtyFailureAdvancesWorkingPathsAndContinues(t *testing.T) {
+	root, s, p := retryFixture(t)
 	ctx := context.Background()
-	repo, err := synthrepo.Generate(ctx, t.TempDir(), synthrepo.Options{Files: 12, History: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := embedded.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
 	state := &SyncState{}
-	path := filepath.Join(repo.Dir, "bad.go")
-	if err := os.WriteFile(path, []byte("package broken\nfunc ("), 0600); err != nil {
+	if err := syncGitRepo(ctx, retryIndexer(root, s, p), root, state, false, "main"); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncGitRepo(ctx, identityIndexer(t, repo.Dir, store), repo.Dir, state, false, "main"); err == nil {
-		t.Fatal("failed parse reported success")
+	head := state.GetBranchState("main").LastCommit
+	retryWrite(t, root, "bad.go", "package p\nfunc DirtyBad() {}\n")
+	retryWrite(t, root, "good.go", "package p\nfunc DirtyGood() {}\n")
+	p.fail = true
+	p.attempts = nil
+	idx := retryIndexer(root, s, p)
+	if err := syncGitRepo(ctx, idx, root, state, false, "main"); err != nil {
+		t.Fatalf("dirty per-file failure aborted: %v", err)
 	}
-	if state.GetBranchState("main").LastCommit != "" {
-		t.Fatal("advanced past failed initial index")
+	bs := state.GetBranchState("main")
+	if bs.LastCommit != head || !reflect.DeepEqual(bs.WorkingTreePaths, []string{"bad.go", "good.go"}) || !reflect.DeepEqual(retryStatePaths(t, bs), []string{"bad.go"}) {
+		t.Fatalf("dirty progress %+v", bs)
 	}
-	if err := os.WriteFile(path, []byte("package fixed\nfunc Fixed() {}"), 0600); err != nil {
+	if !reflect.DeepEqual(p.attempts, []string{"bad.go", "good.go"}) {
+		t.Fatalf("did not continue past bad file exactly once: %v", p.attempts)
+	}
+	if len(idx.Stats().Errors) != 1 {
+		t.Fatalf("errors %v", idx.Stats().Errors)
+	}
+	// Revert both files without changing HEAD. RetryPaths restores the bad file,
+	// WorkingTreePaths restores the good file, and both ledgers become empty.
+	retryWrite(t, root, "bad.go", "package p\nfunc Bad() {}\n")
+	retryWrite(t, root, "good.go", "package p\nfunc Good() {}\n")
+	p.fail = false
+	p.attempts = nil
+	if err := syncGitRepo(ctx, retryIndexer(root, s, p), root, state, false, "main"); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncGitRepo(ctx, identityIndexer(t, repo.Dir, store), repo.Dir, state, false, "main"); err != nil {
-		t.Fatal(err)
+	if len(retryStatePaths(t, bs)) != 0 || len(bs.WorkingTreePaths) != 0 {
+		t.Fatalf("restored state %+v", bs)
 	}
-	old := state.GetBranchState("main").LastCommit
-	if err := os.WriteFile(path, []byte("package broken\nfunc ("), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"add", "-A"}, {"-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "broken"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo.Dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v: %v %s", args, err, out)
-		}
-	}
-	if err := syncGitRepo(ctx, identityIndexer(t, repo.Dir, store), repo.Dir, state, false, "main"); err == nil {
-		t.Fatal("failed incremental parse reported success")
-	}
-	if state.GetBranchState("main").LastCommit != old {
-		t.Fatal("advanced past failed incremental index")
+	if !reflect.DeepEqual(p.attempts, []string{"bad.go", "good.go"}) {
+		t.Fatalf("restored paths %v", p.attempts)
 	}
 }
 

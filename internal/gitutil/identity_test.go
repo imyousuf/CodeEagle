@@ -53,8 +53,8 @@ func TestWorktreeIdentityAndScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if scope != id.DirtyScope() || len(reads) < 2 || reads[1] != id.CommittedScope() {
-		t.Fatalf("dirty scope=%s reads=%v", scope, reads)
+	if scope != id.CommittedScope() || len(reads) == 0 || reads[0] != id.CommittedScope() {
+		t.Fatalf("dirty edits must remain in committed scope=%s reads=%v", scope, reads)
 	}
 	live, err := LiveWorktreeScopes(r.Dir)
 	if err != nil {

@@ -9,6 +9,9 @@ import (
 
 // BranchSyncState tracks the sync state for a single branch.
 type BranchSyncState struct {
+	// RetryPaths are repository-relative failures retried before new changes.
+	// Commit and working-tree progress can advance independently of bad files.
+	RetryPaths       []string  `json:"retry_paths,omitempty"`
 	WorkingTreePaths []string  `json:"working_tree_paths,omitempty"`
 	RepositoryID     string    `json:"repository_id,omitempty"`
 	LastCommit       string    `json:"last_commit,omitempty"`

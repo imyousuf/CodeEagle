@@ -83,6 +83,7 @@ type Indexer struct {
 	errors       []string
 	lastIndex    time.Time
 	changedFiles map[string]struct{} // tracks relative paths of files changed since last reset
+	fileFailures map[string]error    // absolute paths; successful indexing clears a failure
 }
 
 // NewIndexer creates a new Indexer with the given configuration.
@@ -225,7 +226,8 @@ func (idx *Indexer) IndexFile(ctx context.Context, filePath string) error {
 // using the provided timestamp as UpdatedAt for all nodes.
 // filePath must be an absolute path. It is converted to a relative path before
 // passing to the parser and graph store.
-func (idx *Indexer) IndexFileWithTimestamp(ctx context.Context, filePath string, updatedAt time.Time) error {
+func (idx *Indexer) IndexFileWithTimestamp(ctx context.Context, filePath string, updatedAt time.Time) (indexErr error) {
+	defer func() { idx.recordFileOutcome(filePath, indexErr) }()
 	p, ok := idx.registry.ParserForFile(filePath)
 	if !ok {
 		return nil // no parser for this file
@@ -510,9 +512,7 @@ func (idx *Indexer) IndexDirectory(ctx context.Context, dirPath string) error {
 		}
 
 		if err := idx.IndexFileWithTimestamp(ctx, path, info.ModTime()); err != nil {
-			idx.mu.Lock()
-			idx.errors = append(idx.errors, fmt.Sprintf("%s: %v", path, err))
-			idx.mu.Unlock()
+			idx.warnFileFailure(path, err)
 			// Continue indexing other files.
 		}
 
