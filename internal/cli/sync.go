@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/imyousuf/CodeEagle/internal/cli/timings"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
@@ -48,6 +49,13 @@ type SyncOption func(*syncOptions)
 
 type syncOptions struct {
 	showProgress bool
+	showTimings  bool
+	timingsErr   io.Writer
+}
+
+// WithTimings prints wall times for every sync phase through logFn.
+func WithTimings() SyncOption {
+	return func(o *syncOptions) { o.showTimings = true }
 }
 
 // WithProgress enables progress reporting during sync.
@@ -61,7 +69,32 @@ func WithProgress() SyncOption {
 //
 // warnFn receives non-fatal warnings (e.g., provider detection failures).
 // logFn receives progress messages.
-func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, verboseMode bool, logFn func(format string, args ...any), warnFn func(format string, args ...any), opts ...SyncOption) error {
+func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, verboseMode bool, logFn func(format string, args ...any), warnFn func(format string, args ...any), opts ...SyncOption) (syncErr error) {
+	var sopts syncOptions
+	for _, o := range opts {
+		o(&sopts)
+	}
+	jsonTimings := os.Getenv("CODEEAGLE_TIMINGS_JSON") == "1"
+	var timer *timings.Recorder
+	if sopts.showTimings || jsonTimings {
+		timer = timings.New()
+		// Register first so reports include deferred resource closes and are
+		// emitted even when opening the store or indexing fails.
+		defer func() {
+			report := timer.Finish(syncErr == nil)
+			if sopts.showTimings {
+				logFn("%s", report.Table())
+			}
+			if jsonTimings {
+				w := sopts.timingsErr
+				if w == nil {
+					w = os.Stderr
+				}
+				// Reporting must not change the outcome of the sync.
+				_ = report.WriteJSON(w)
+			}
+		}()
+	}
 	// Open read-write store, waiting out a reader such as an agent's query:
 	// readers hold the database only while they run.
 	var currentBranch string
@@ -150,12 +183,6 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		}
 	}
 
-	// Apply options.
-	var sopts syncOptions
-	for _, o := range opts {
-		o(&sopts)
-	}
-
 	// Determine non-git roots for basename-prefixed paths.
 	nonGitRoots := make(map[string]bool)
 	for _, p := range paths {
@@ -188,11 +215,14 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 	logFn("Syncing (%s) on branch %q...", mode, currentBranch)
 
+	timer.Start("index")
 	if err := indexer.SyncFiles(cmdCtx, idx, paths, cfg.ConfigDir, full, currentBranch); err != nil {
+		timer.Start("")
 		return fmt.Errorf("sync: %w", err)
 	}
 
 	// Run LLM summarization if enabled, but only when files actually changed.
+	timer.Start("summarize")
 	if idx.HasChanges() {
 		idx.RunSummarization(cmdCtx)
 	} else if verboseMode {
@@ -200,6 +230,7 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 
 	// Run cross-service linker on full sync or when files changed.
+	timer.Start("linker")
 	if idx.HasChanges() || full {
 		var linkerLLM llm.Client
 		if cfg.Agents.AutoLink {
@@ -212,6 +243,7 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 
 	// Queue-based enrichment for documents/images not yet processed.
+	timer.Start("enrichment")
 	if idx.HasChanges() || full {
 		if qErr := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); qErr != nil {
 			warnFn("Warning: queue enrichment: %v", qErr)
@@ -219,6 +251,7 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 
 	// Run vector indexing if an embedding provider is available.
+	timer.Start("vectors")
 	if verboseMode {
 		logFn("[vector] Detecting embedding provider...")
 	}
@@ -234,14 +267,17 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		}
 		// Relate what changed to what was discussed, now that both can be
 		// found by meaning.
+		timer.Start("relations")
 		autoRelations(cmdCtx, cfg, store, paths, vs, logFn, warnFn)
 	} else {
 		// Without vectors nothing is judged, but documents still get
 		// their briefs.
+		timer.Start("relations")
 		autoRelations(cmdCtx, cfg, store, paths, nil, logFn, warnFn)
 	}
 
 	// Cleanup stale branches.
+	timer.Start("cleanup")
 	if len(cfg.Repositories) > 0 {
 		statePath := cfg.ConfigDir + "/" + "sync.state"
 		state, err := indexer.LoadSyncState(statePath)
@@ -254,12 +290,14 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 
 	// Print stats.
+	timer.Start("stats")
 	stats := idx.Stats()
 	logFn("Sync complete: %d files indexed, %d nodes, %d edges",
 		stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal)
 	if len(stats.Errors) > 0 {
 		logFn("  Errors: %d", len(stats.Errors))
 	}
+	timer.Start("")
 
 	return nil
 }
@@ -270,6 +308,7 @@ func newSyncCmd() *cobra.Command {
 	var importGraph bool
 	var branch string
 	var showProgress bool
+	var showTimings bool
 
 	cmd := &cobra.Command{
 		Use:   "sync",
@@ -314,7 +353,10 @@ already-indexed images. Use --force with --faces-only to re-scan all images.`,
 
 			// Normal sync — delegate to RunSync.
 			paths := repoPaths(cfg)
-			var syncOpts []SyncOption
+			syncOpts := []SyncOption{func(o *syncOptions) { o.timingsErr = errOut }}
+			if showTimings {
+				syncOpts = append(syncOpts, WithTimings())
+			}
 			if showProgress {
 				syncOpts = append(syncOpts, WithProgress())
 			}
@@ -324,6 +366,7 @@ already-indexed images. Use --force with --faces-only to re-scan all images.`,
 
 	cmd.Flags().BoolVar(&full, "full", false, "full re-index of all files")
 	cmd.Flags().BoolVar(&showProgress, "progress", false, "show sync progress")
+	cmd.Flags().BoolVar(&showTimings, "timings", false, "show wall time for every sync phase")
 	cmd.Flags().BoolVar(&exportGraph, "export", false, "export current branch graph to a file")
 	cmd.Flags().BoolVar(&importGraph, "import", false, "import a graph export file")
 	cmd.Flags().StringVar(&branch, "branch", "", "target branch for import (auto-detected if empty)")
