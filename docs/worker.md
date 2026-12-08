@@ -77,10 +77,56 @@ drains handlers, closes database handles, then releases the ownership lock.
 The wire format is one JSON request and response per Unix connection, with
 protocol version `1`. Requests carry an operation, repository identity, view
 root, optional paths, and an operation-specific payload. Responses carry a
-view, generation, pending-embedding count, payload, and any error. Generation
-and embedding freshness semantics belong to the snapshot activity; a zero
-generation currently makes no freshness promise, and `wait` reports that its
-generation handler is not yet available.
+view, graph generation, requested/completed job revisions, pending-embedding
+count, per-file errors (count, paths and diagnostics), background failure count,
+last background error, next retry time, payload, and any whole-job error. Every daemon read request uses one Badger read
+transaction; its graph reads and generation stamp come from that snapshot.
+A generation advances in the same transaction as a graph publication and
+includes changes in the view's fallback scopes.
+
+This is **not whole-sync atomicity**: a reader can see a sync partway through,
+file by file. Ordinary files publish atomically; a file larger than one Badger
+transaction publishes several atomic chunks, each with its own generation.
+`--fresh` and `wait` complete only once the whole requested code job succeeds.
+They do not wait for embeddings or models. The RPC `wait` request takes the
+job's `revision`, which is distinct from the graph generation.
+
+Use `query --fresh`, `rag --fresh`, or `find --fresh` to schedule an incremental
+code sync for the caller's view, wait for its job revision, and then take the
+response snapshot. That sync's Git status/diff discovers dirty, untracked and
+deleted paths at the caller's root, including detached worktrees; there is no
+separate, discarded status probe. Per-file parse failures complete the job with
+diagnostics while successful files remain queryable; the retry ledger retries
+failed paths on the next sync. Whole-job failures (such as Git, store or linker
+errors) still fail the request. Standalone sync continues to warn on linker
+errors, while the daemon code lane reports them as job failures.
+
+Per-view queues coalesce saves for 300 ms and retain up to 4096 view records.
+Code jobs and background work have separate workers. Superseding saves cancel
+that view's running background work. Embedding reconciliation, global links,
+document models, service summaries, LLM linking and relations run in the
+background lane. The pending count records queued embeddable-node checks;
+cache hits can finish without making an embedding call. A zero count alone
+does not promise a fully embedded repository.
+
+Unfinished background work accumulates the union of changed paths and retains
+any Full request. Incremental vector work queries only those paths, without a
+gaps or staleness scan. Full vector initialization, format migration, repository
+backfill and stale-vector cleanup run only for explicit `sync --full` jobs;
+there is no periodic full sweep. Search filters vectors whose graph nodes were
+deleted until that cleanup. A backfill limit leaves pending checks for the next
+code job (or a Full job), and is not a background failure.
+
+Background failures retry per view with exponential backoff from 1 second to
+10 minutes. The failure count, last error and retry deadline persist across
+restart and appear in responses and `status`. Success resets the backoff;
+supersession cancellation does not count as a provider failure. New saves do
+not bypass an outstanding retry delay.
+
+Requested/completed revisions and background intent are persisted in the
+graph database under NUL-separated keys. Pending work is replayed after a
+restart; execution is at least once. Standalone sync retains its synchronous
+maintenance behavior when there is no worker.
 
 Clients first try the registered daemon. Direct readers acquire a shared
 lock on `daemon.lock`, so parallel queries can coexist; direct writers and

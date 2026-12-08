@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -50,7 +49,7 @@ Files are grouped by content hash and MIME type. Groups with fewer than
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			fileTypes := []graph.NodeType{
 				graph.NodeFile,

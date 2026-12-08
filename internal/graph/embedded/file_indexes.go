@@ -155,7 +155,7 @@ func (s *BranchStore) readEntries(ctx context.Context, family, direction, value 
 		return nil, err
 	}
 	var out []FileIndexEntry
-	err := s.db.View(func(txn *badger.Txn) error {
+	err := s.read(ctx, func(txn *badger.Txn) error {
 		return visitEntries(txn, fileIndexKey(family, s.writeBranch, direction, value), func(e FileIndexEntry) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -195,7 +195,7 @@ func (s *BranchStore) OwnedEdges(ctx context.Context, path string) ([]*graph.Edg
 		return nil, err
 	}
 	var out []*graph.Edge
-	err := s.db.View(func(txn *badger.Txn) error {
+	err := s.read(ctx, func(txn *badger.Txn) error {
 		ids, err := ownedEdgeIDs(txn, s.writeBranch, path)
 		if err != nil {
 			return err

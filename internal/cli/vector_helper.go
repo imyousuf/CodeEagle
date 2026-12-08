@@ -84,6 +84,9 @@ func openVectorStore(cfg *config.Config, store *embedded.BranchStore, branch str
 // store is the view the vector store reads; changedFiles are the graph paths
 // this sync re-indexed.
 func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool, store graph.Store, changedFiles []string, logFn func(string, ...any)) error {
+	return syncVectorIndexContext(context.Background(), vs, cfg, full, store, changedFiles, logFn)
+}
+func syncVectorIndexContext(ctx context.Context, vs *vectorstore.VectorStore, cfg *config.Config, full bool, store graph.Store, changedFiles []string, logFn func(string, ...any)) error {
 	if vs == nil {
 		return nil
 	}
@@ -108,7 +111,7 @@ func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool,
 		} else {
 			logFn("[vector] Building vector index from graph...")
 		}
-		if err := vs.Rebuild(ctx2()); err != nil {
+		if err := vs.Rebuild(ctx); err != nil {
 			return fmt.Errorf("rebuild vector index: %w", err)
 		}
 		if err := vs.Save(); err != nil {
@@ -120,7 +123,6 @@ func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool,
 
 	// Compare changed nodes' embedded text before any eviction. Node IDs are
 	// stable across body-only edits, so source changes need not change vectors.
-	ctx := ctx2()
 	var changed []*graph.Node
 	if store != nil {
 		for _, path := range changedFiles {
@@ -189,7 +191,7 @@ func embedMissingMeetingsContext(ctx context.Context, cfg *config.Config, store 
 		return
 	}
 	types := append(graph.MeetingNodeTypes(), graph.NodeTopic)
-	n, err := vs.EmbedMissing(ctx2(), cfg.Vector.BackfillLimit, types...)
+	n, err := vs.EmbedMissing(ctx, cfg.Vector.BackfillLimit, types...)
 	if err != nil {
 		fmt.Fprintf(out, "\nNote: could not embed new meetings for search by meaning: %v\n", err)
 		return
@@ -245,9 +247,4 @@ func openReadOnlyVectorStore(cfg *config.Config, store *embedded.BranchStore, br
 func openAgentVectorStore(cfg *config.Config, store *embedded.BranchStore, branch string) *vectorstore.VectorStore {
 	vs, _ := vectorstore.OpenReadOnlyWithLoad(cfg, store, branch)
 	return vs
-}
-
-// ctx2 returns a background context. Named to avoid conflict with existing ctx() in sync.go.
-func ctx2() context.Context {
-	return context.Background()
 }

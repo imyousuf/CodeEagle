@@ -26,7 +26,12 @@ type verbRequest struct {
 }
 
 func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, error) {
-	client, lock, err := daemon.ConnectOrReadLock(ctx, v.cfg.ResolveDBPath(dbPath))
+	fresh, _ := ctx.Value(freshKey{}).(bool)
+	connect := daemon.ConnectOrReadLock
+	if fresh {
+		connect = daemon.ConnectOrLock
+	}
+	client, lock, err := connect(ctx, v.cfg.ResolveDBPath(dbPath))
 	if err != nil {
 		if errors.Is(err, daemon.ErrOwned) {
 			if cached := v.cache.Load(); cached != nil {
@@ -55,7 +60,7 @@ func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, erro
 		if len(roots) > 0 {
 			view = roots[0]
 		}
-		response, err := client.Call(ctx, daemon.Request{Operation: op, ViewRoot: view, Payload: payload})
+		response, err := client.Call(ctx, daemon.Request{Operation: op, ViewRoot: view, Payload: payload, Fresh: fresh})
 		if err != nil {
 			return "", err
 		}
@@ -64,6 +69,14 @@ func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, erro
 		return out, err
 	}
 	defer lock.Close()
+	if fresh {
+		cfg := *v.cfg
+		cfg.Graph.DBPath = lock.Path
+		log := func(string, ...any) {}
+		if err := RunSync(context.WithValue(ctx, directLeaseKey{}, true), &cfg, repoPaths(&cfg), false, false, log, log); err != nil {
+			return "", err
+		}
+	}
 	local := newVerbs(v.cfg)
 	local.local = true
 	if cached := v.cache.Load(); cached != nil {

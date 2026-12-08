@@ -45,7 +45,7 @@ func newQueryCmd() *cobra.Command {
 				Language:    language,
 			}
 
-			nodes, err := store.QueryNodes(context.Background(), filter)
+			nodes, err := store.QueryNodes(cmd.Context(), filter)
 			if err != nil {
 				return fmt.Errorf("query nodes: %w", err)
 			}
@@ -115,7 +115,7 @@ func newQuerySymbolsCmd() *cobra.Command {
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 			nodes, err := store.QueryNodes(ctx, graph.NodeFilter{FilePath: filePath})
 			if err != nil {
 				return fmt.Errorf("query nodes: %w", err)
@@ -263,7 +263,7 @@ func newQueryInterfaceCmd() *cobra.Command {
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 			interfaces, err := store.QueryNodes(ctx, graph.NodeFilter{
 				Type:        graph.NodeInterface,
 				NamePattern: namePattern,
@@ -407,7 +407,7 @@ re-run with the id, or narrow with --node-type or --package.`,
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			node, err := resolveNodeRef(ctx, store, nodeArg, packageFilter, nodeType)
 			if err != nil {

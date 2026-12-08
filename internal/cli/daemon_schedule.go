@@ -1,0 +1,199 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+
+	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/vectorstore"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+)
+
+type captureKey struct{}
+type backgroundCapture struct{ result daemon.JobResult }
+type backgroundWork = daemon.BackgroundWork
+
+func (o *daemonOwner) startScheduler(ctx context.Context) error {
+	scheduler, err := daemon.NewScheduler(ctx, o.graph, func(ctx context.Context, r daemon.Request) (daemon.JobResult, error) {
+		cfg, err := o.viewConfig(r)
+		if err != nil {
+			return daemon.JobResult{}, err
+		}
+		capture := &backgroundCapture{}
+		if r.Operation == "meetings" {
+			payload, e := json.Marshal(backgroundWork{Root: r.ViewRoot, Meetings: true})
+			return daemon.JobResult{Background: payload}, e
+		}
+		ctx = context.WithValue(context.WithValue(ctx, daemonOwnerKey{}, o), captureKey{}, capture)
+		ctx = context.WithValue(ctx, commandConfigKey{}, cfg)
+		o.write.Lock()
+		defer o.write.Unlock()
+		if r.Operation == "command" {
+			if r.Full {
+				var command commandRequest
+				if e := json.Unmarshal(r.Payload, &command); e != nil {
+					return daemon.JobResult{}, e
+				}
+				if command.Flags == nil {
+					command.Flags = map[string]string{}
+				}
+				command.Flags["full"] = "true"
+				r.Payload, _ = json.Marshal(command)
+			}
+			capture.result.Output, err = serveCommand(ctx, cfg, r)
+		} else if o.index != nil && !r.Full {
+			err = o.index(ctx, cfg, r.Paths)
+		} else {
+			log := func(string, ...any) {}
+			err = RunSync(ctx, cfg, repoPaths(cfg), r.Full, false, log, log)
+		}
+		return capture.result, err
+	}, o.runBackground)
+	if err != nil {
+		return err
+	}
+	o.scheduler = scheduler
+	return nil
+}
+
+func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Response, error) {
+	if r.Operation == "ping" {
+		return o.handleOperation(ctx, r)
+	}
+	cfg, err := o.viewConfig(r)
+	if err != nil {
+		return daemon.Response{}, err
+	}
+	root := r.ViewRoot
+	if root == "" && len(cfg.Repositories) > 0 {
+		root = cfg.Repositories[0].Path
+	}
+	view := root
+	if view == "" {
+		view = o.lock.Path
+	}
+	view, err = filepath.Abs(view)
+	if err != nil {
+		return daemon.Response{}, err
+	}
+	if canonical, e := filepath.EvalSymlinks(view); e == nil {
+		view = canonical
+	}
+	r.ViewRoot = root
+	write := r.Operation == "index" || r.Operation == "meetings"
+	if r.Operation == "meetings" {
+		view += "#meetings"
+	}
+	if r.Operation == "command" {
+		var c commandRequest
+		if err := json.Unmarshal(r.Payload, &c); err != nil {
+			return daemon.Response{}, err
+		}
+		write = len(c.Path) > 0 && c.Path[0] == "sync"
+		if write {
+			r.Full = c.Flags["full"] == "true"
+		}
+	}
+	var revision uint64
+	if r.Fresh {
+		if root == "" {
+			return daemon.Response{}, errors.New("fresh requires a repository view")
+		}
+		// The incremental sync probes this view's working tree, including
+		// dirty, untracked and deleted paths. A separate status probe would
+		// duplicate that work and race the one whose paths are actually used.
+	}
+	if write || r.Fresh {
+		job := r
+		job.Fresh = false
+		if !write {
+			job.Operation = "index"
+			job.Payload = nil
+		}
+		revision, err = o.scheduler.Submit(ctx, view, job)
+		if err != nil {
+			return daemon.Response{}, err
+		}
+		if err = o.scheduler.Wait(ctx, view, revision); err != nil {
+			return daemon.Response{}, err
+		}
+	} else if r.Operation == "wait" {
+		revision = r.Revision
+		if revision == 0 {
+			return daemon.Response{}, errors.New("wait requires a job revision, not a graph generation")
+		}
+		if err = o.scheduler.Wait(ctx, view, revision); err != nil {
+			return daemon.Response{}, err
+		}
+	}
+	branch, reads, err := gitutil.ResolveReadBranches(repoPaths(cfg))
+	if err != nil {
+		return daemon.Response{}, err
+	}
+	s := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
+	var response daemon.Response
+	err = s.Snapshot(ctx, func(snapshot context.Context) error {
+		var e error
+		if write || r.Operation == "wait" {
+			response = daemon.Response{Version: daemon.Version}
+		} else {
+			response, e = o.handleOperation(snapshot, r)
+			if e != nil {
+				return e
+			}
+		}
+		response.View = view
+		response.Revision = revision
+		response.Generation, e = s.Generation(snapshot)
+		if e != nil {
+			return e
+		}
+		job, e := o.graph.Job(snapshot, view)
+		if e != nil {
+			return e
+		}
+		response.PendingEmbeddings = job.PendingEmbeddings
+		response.BackgroundFailures = job.BackgroundFailures
+		response.BackgroundError = job.BackgroundError
+		response.BackgroundRetryAt = job.BackgroundRetryAt
+		response.FileErrors = job.FileErrors
+		response.FileErrorCount = len(job.FileErrors)
+		if write && r.Operation == "command" {
+			response.Payload = job.Output
+		}
+		response.CompletedRevision = job.Completed
+		response.RequestedRevision = job.Requested
+		return nil
+	})
+	return response, err
+}
+
+func captureBackground(ctx context.Context, cfg *config.Config, store graph.Store, paths []string, full bool) error {
+	capture, _ := ctx.Value(captureKey{}).(*backgroundCapture)
+	if capture == nil {
+		return errors.New("missing background capture")
+	}
+	root := ""
+	if len(cfg.Repositories) > 0 {
+		root = cfg.Repositories[0].Path
+	}
+	capture.result.Background, _ = json.Marshal(backgroundWork{Root: root, Full: full, Paths: paths})
+	for _, path := range paths {
+		nodes, err := store.QueryNodes(ctx, graph.NodeFilter{FilePath: path})
+		if err != nil {
+			return err
+		}
+		for _, n := range nodes {
+			if vectorstore.IsEmbeddable(n.Type) {
+				capture.result.PendingEmbeddings++
+				capture.result.PendingIDs = append(capture.result.PendingIDs, n.ID)
+			}
+		}
+	}
+	return nil
+}

@@ -19,17 +19,19 @@ import (
 // daemonOwner lives in cli so command handlers and RunSync can be injected
 // without the transport depending on CLI or the worker importing CLI.
 type daemonOwner struct {
-	cfg     *config.Config
-	graph   *embedded.BranchStore
-	vectors *vectorstore.VectorStore
-	lock    *daemon.Lock
-	server  *daemon.Server
-	write   sync.Mutex
-	close   sync.Once
+	cfg       *config.Config
+	graph     *embedded.BranchStore
+	vectors   *vectorstore.VectorStore
+	lock      *daemon.Lock
+	server    *daemon.Server
+	scheduler *daemon.Scheduler
+	write     sync.Mutex
+	close     sync.Once
 	// Set before Serve: RunSync and request-level command adapters are wired
 	// here, while the transport and graph client remain independent of Cobra.
-	index   func(context.Context, *config.Config, []string) error
-	command func(context.Context, *config.Config, daemon.Request) (json.RawMessage, error)
+	index    func(context.Context, *config.Config, []string) error
+	meetings func(context.Context, *config.Config) error
+	command  func(context.Context, *config.Config, daemon.Request) (json.RawMessage, error)
 }
 type daemonOwnerKey struct{}
 
@@ -48,6 +50,9 @@ func openDaemonOwner(cfg *config.Config) (*daemonOwner, error) {
 	return &daemonOwner{cfg: &copy, graph: graph, lock: lock}, nil
 }
 func (o *daemonOwner) serve(ctx context.Context) error {
+	if err := o.startScheduler(ctx); err != nil {
+		return err
+	}
 	server, err := daemon.Serve(ctx, o.lock, o.cfg.ConfigDir, o.handle)
 	if err != nil {
 		return err
@@ -59,6 +64,9 @@ func (o *daemonOwner) Close() {
 	o.close.Do(func() {
 		if o.server != nil {
 			o.server.Close()
+		}
+		if o.scheduler != nil {
+			o.scheduler.Close()
 		}
 		if o.vectors != nil {
 			o.vectors.Close()
@@ -108,7 +116,7 @@ func (o *daemonOwner) viewConfig(r daemon.Request) (*config.Config, error) {
 	return &cfg, nil
 }
 
-func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Response, error) {
+func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (daemon.Response, error) {
 	result := daemon.Response{Version: daemon.Version}
 	if r.Operation == "ping" {
 		return result, nil

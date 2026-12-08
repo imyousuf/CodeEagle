@@ -54,7 +54,7 @@ Test functions, init(), and main() are always excluded.`,
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			// Collect candidate node types.
 			types := []graph.NodeType{graph.NodeFunction, graph.NodeMethod}
@@ -241,7 +241,7 @@ Levels:
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			if level == "file" {
 				return runFileCoverage(ctx, cmd, store, pkg, language, jsonOut)

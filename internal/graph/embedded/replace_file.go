@@ -26,15 +26,33 @@ func (m fileMutation) apply(txn *badger.Txn) error {
 
 // ReplaceFile replaces the write scope's file nodes, indexes and connected
 // edges. Like DeleteByFile, it removes incoming as well as outgoing edges.
-// Ordinary files publish atomically in one transaction. Only ErrTxnTooBig
+// Ordinary files publish atomically in one transaction. Oversized files publish
+// several atomic chunks, each with its own generation; fresh/wait acknowledge
+// only a successful whole code job, never a partial chunk. Only ErrTxnTooBig
 // triggers ordered chunk commits; oversized files can be partially visible
 // (or partially written on error), and their callers must serialize writes
 // and retry the whole file on failure. No fallback scope is modified.
 func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error {
+	for {
+		err := s.replaceFileOnce(ctx, path, nodes, edges)
+		if !errors.Is(err, badger.ErrConflict) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	txn := s.db.NewTransaction(true)
+	if err := s.bumpGeneration(txn); err != nil {
+		txn.Discard()
+		return err
+	}
 	mutations, err := s.fileMutations(ctx, txn, path, nodes, edges)
 	if err != nil {
 		txn.Discard()
@@ -64,6 +82,9 @@ func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*gra
 func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMutation) error {
 	txn := s.db.NewTransaction(true)
 	defer func() { txn.Discard() }()
+	if err := s.bumpGeneration(txn); err != nil {
+		return err
+	}
 	pending := 0
 	for _, m := range mutations {
 		if err := ctx.Err(); err != nil {
@@ -75,6 +96,9 @@ func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMuta
 				return fmt.Errorf("commit file chunk: %w", err)
 			}
 			txn = s.db.NewTransaction(true)
+			if err := s.bumpGeneration(txn); err != nil {
+				return err
+			}
 			pending = 0
 			err = m.apply(txn)
 		}

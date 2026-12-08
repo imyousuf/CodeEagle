@@ -231,7 +231,7 @@ func (s *BranchStore) importRecord(ctx context.Context, rec exportRecord, branch
 		if err := validateIndexComponents(branch, e.Name, e.FilePath, e.NodeID, e.Kind); err != nil {
 			return err
 		}
-		return s.db.Update(func(txn *badger.Txn) error {
+		return s.View(branch, []string{branch}).update(func(txn *badger.Txn) error {
 			for _, key := range entryKeys(prefixRef, branch, e) {
 				if err := txn.Set(key, rec.Data); err != nil {
 					return err

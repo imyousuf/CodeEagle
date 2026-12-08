@@ -393,8 +393,17 @@ its shape:
   versioned Unix socket through the database's `daemon.json`; direct access
   requires acquiring the same lock. Shutdown drains requests, closes handles,
   then releases the lock. Query, rag, status, sync and public verbs use the
-  socket while MCP graph tools use a read-only graph RPC adapter. Snapshot
-  generations and freshness waits are reserved for the snapshot phase.
+  socket while MCP graph tools use a read-only graph RPC adapter. Reads share
+  one Badger transaction and report its publication generation. Per-view jobs
+  coalesce for 300 ms; persisted job revisions govern `--fresh` and `wait`.
+  Embeddings, models and relations use a separate background worker.
+  A sync is visible file by file: ordinary files are atomic, while oversized
+  files publish several atomic chunks, each with its own generation.
+  Per-file parse failures are reported while successful files remain queryable;
+  `--fresh` uses the incremental sync's working-tree discovery. Background
+  vector jobs accumulate changed paths; full backfill/cleanup requires an
+  explicit `sync --full`. Provider failures back off from 1 second to 10 minutes,
+  with persisted failure diagnostics exposed in responses and status.
 - **What is watched is the configured repositories, not the registry root.**
   A root may hold far more than it indexes — the home project's root is
   `~` while it indexes four directories under it — and two roots may nest.

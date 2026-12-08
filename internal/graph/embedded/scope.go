@@ -243,7 +243,7 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 			end := min(start+batchSize, len(pending))
 			batch := pending[start:end]
 
-			err := s.db.Update(func(txn *badger.Txn) error {
+			err := s.View(to, []string{to}).update(func(txn *badger.Txn) error {
 				for _, e := range batch {
 					if _, err := txn.Get(e.key); err == nil {
 						// Already present under the target scope; leave it.
@@ -266,7 +266,7 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 		// run leaves duplicates rather than losing data.
 		for start := 0; start < len(pending); start += batchSize {
 			end := min(start+batchSize, len(pending))
-			err := s.db.Update(func(txn *badger.Txn) error {
+			err := s.View(from, []string{from}).update(func(txn *badger.Txn) error {
 				for i := start; i < end; i++ {
 					rest := strings.TrimPrefix(string(pending[i].key), prefix+to+separator)
 					if err := txn.Delete([]byte(prefix + from + separator + rest)); err != nil {

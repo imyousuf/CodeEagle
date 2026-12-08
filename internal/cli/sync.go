@@ -14,6 +14,7 @@ import (
 
 	"github.com/imyousuf/CodeEagle/internal/cli/timings"
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
 	"github.com/imyousuf/CodeEagle/internal/linker"
@@ -210,76 +211,75 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		return fmt.Errorf("sync: %w", err)
 	}
 
-	// Automatic generative work is persisted for explicit commands, never run
-	// while the code index is being refreshed.
-	timer.Start("summarize")
-
-	// Run cross-service linker on full sync or when files changed.
+	// Publish deterministic code links before completing the code job.
 	timer.Start("linker")
 	if linkChanges != nil && (len(linkChanges.Paths()) > 0 || full) {
 		lnk := linker.NewLinker(store, nil, logFn, verboseMode)
 		sources, err := linkChanges.Sources(cmdCtx)
+		if err == nil {
+			err = lnk.RunScoped(cmdCtx, sources)
+		}
 		if err != nil {
-			return fmt.Errorf("link dependencies: %w", err)
+			if cmdCtx.Value(captureKey{}) != nil {
+				return fmt.Errorf("linker: %w", err)
+			}
+			logFn("Warning: linker failed: %v", err)
 		}
-		if err := lnk.RunScoped(cmdCtx, sources); err != nil {
-			warnFn("Warning: linker failed: %v", err)
-		}
-		qs, err := queue.Open(filepath.Join(cfg.ConfigDir, "queue.db"))
-		if err != nil {
-			return err
-		}
-		err = qs.QueueGlobalLink(currentBranch)
-		closeErr := qs.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
+		if cmdCtx.Value(captureKey{}) == nil {
+			qs, err := queue.Open(filepath.Join(cfg.ConfigDir, "queue.db"))
+			if err != nil {
+				return err
+			}
+			err = qs.QueueGlobalLink(currentBranch)
+			closeErr := qs.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
 		}
 	}
-
-	// Queue-based enrichment for documents/images not yet processed.
 	if sopts.afterCodeSync != nil {
 		if err := sopts.afterCodeSync(cmdCtx, cfg, store); err != nil {
 			return err
 		}
 	}
-	timer.Start("summarize")
-	if err := queueModelWork(cmdCtx, cfg, store, paths); err != nil {
-		warnFn("Warning: queue model enrichment: %v", err)
-	}
-	timer.Start("enrichment")
-	if (idx.HasChanges() || full) && defaultModelScope(paths, store.WriteBranch()) {
-		if qErr := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); qErr != nil {
-			warnFn("Warning: queue enrichment: %v", qErr)
+	if cmdCtx.Value(captureKey{}) != nil {
+		if err := captureBackground(cmdCtx, cfg, store, idx.ChangedFiles(), full); err != nil {
+			return err
 		}
-	}
-
-	// Run vector indexing if an embedding provider is available.
-	timer.Start("vectors")
-	if verboseMode {
-		logFn("[vector] Detecting embedding provider...")
-	}
-	vecGraph := vectorGraphView(store)
-	vs, closeVectors, vecErr := commandVectors(cmdCtx, cfg, vecGraph, currentBranch, true, logFn)
-	defer closeVectors()
-	if vecErr != nil {
-		warnFn("Warning: vector store: %v", vecErr)
-	}
-	if vs != nil {
-		if err := syncVectorIndex(vs, cfg, full, vecGraph, idx.ChangedFiles(), logFn); err != nil {
-			warnFn("Warning: vector indexing failed: %v", err)
-		}
-		// Relate what changed to what was discussed, now that both can be
-		// found by meaning.
-		timer.Start("relations")
-		autoRelations(cmdCtx, cfg, store, paths, vs, logFn, warnFn)
 	} else {
-		// Without vectors nothing is judged, but documents still get
-		// their briefs.
-		timer.Start("relations")
-		autoRelations(cmdCtx, cfg, store, paths, nil, logFn, warnFn)
+		timer.Start("summarize")
+		if err := queueModelWork(cmdCtx, cfg, store, paths); err != nil {
+			warnFn("Warning: queue model enrichment: %v", err)
+		}
+		timer.Start("enrichment")
+		if (idx.HasChanges() || full) && defaultModelScope(paths, store.WriteBranch()) {
+			if err := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); err != nil {
+				warnFn("Warning: queue enrichment: %v", err)
+			}
+		}
+		timer.Start("vectors")
+		if verboseMode {
+			logFn("[vector] Detecting embedding provider...")
+		}
+		vecGraph := vectorGraphView(store)
+		vs, closeVectors, vecErr := commandVectors(cmdCtx, cfg, vecGraph, currentBranch, true, logFn)
+		defer closeVectors()
+		if vecErr != nil {
+			warnFn("Warning: vector store: %v", vecErr)
+		}
+		if vs != nil {
+			if err := syncVectorIndex(vs, cfg, full, vecGraph, idx.ChangedFiles(), logFn); err != nil {
+				warnFn("Warning: vector indexing failed: %v", err)
+			}
+			timer.Start("relations")
+			autoRelations(cmdCtx, cfg, store, paths, vs, logFn, warnFn)
+		} else {
+			timer.Start("relations")
+			autoRelations(cmdCtx, cfg, store, paths, nil, logFn, warnFn)
+		}
 	}
 
 	// Cleanup stale branches.
@@ -308,6 +308,15 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 	if len(stats.Errors) > 0 {
 		logFn("  Errors: %d", len(stats.Errors))
+		if capture, ok := cmdCtx.Value(captureKey{}).(*backgroundCapture); ok {
+			// Indexer diagnostics start with the attempted file path. The
+			// retry ledger owns retrying these files; they do not prevent
+			// publishing or reading the rest of this job's code graph.
+			for _, diagnostic := range stats.Errors {
+				path, message, _ := strings.Cut(diagnostic, ": ")
+				capture.result.FileErrors = append(capture.result.FileErrors, daemon.FileError{Path: path, Message: message})
+			}
+		}
 	}
 	timer.Start("")
 

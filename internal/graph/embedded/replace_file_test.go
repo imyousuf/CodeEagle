@@ -283,8 +283,10 @@ func TestReplaceFileChunksOnlyAtBadgerLimit(t *testing.T) {
 	if err := db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
-		it.Rewind()
-		if it.Valid() {
+		for it.Rewind(); it.Valid(); it.Next() {
+			if string(it.Item().Key()) == string(generationKey("main")) {
+				continue
+			}
 			t.Errorf("keys remain after chunked delete: %q", it.Item().Key())
 		}
 		return nil

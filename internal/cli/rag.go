@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -129,7 +128,7 @@ Examples:
 				}
 			}
 
-			hybrid, err := search.Hybrid(context.Background(), store, vs, query, search.HybridOptions{
+			hybrid, err := search.Hybrid(cmd.Context(), store, vs, query, search.HybridOptions{
 				Limit: limit, Types: typeFilter, NoDocs: noDocs,
 				Package: pkg, Language: language, MinScore: minScore,
 			})
@@ -181,7 +180,7 @@ Examples:
 						ChunkText: r.ChunkText,
 					}
 					if showEdges {
-						jr.Edges = search.OneHopEdges(context.Background(), store, r.Node.ID)
+						jr.Edges = search.OneHopEdges(cmd.Context(), store, r.Node.ID)
 					}
 					jResults = append(jResults, jr)
 				}
@@ -224,7 +223,7 @@ Examples:
 				}
 
 				if showEdges {
-					edgeText := search.OneHopEdgesText(context.Background(), store, n.ID)
+					edgeText := search.OneHopEdgesText(cmd.Context(), store, n.ID)
 					if edgeText != "" {
 						fmt.Fprint(out, edgeText)
 					}

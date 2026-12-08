@@ -16,6 +16,21 @@ import (
 
 type commandConfigKey struct{}
 type directLeaseKey struct{}
+type freshKey struct{}
+
+func freshVerb(cmd *cobra.Command) *cobra.Command {
+	cmd.Flags().Bool("fresh", false, "index the caller's latest changes before answering")
+	run := cmd.RunE
+	cmd.RunE = func(c *cobra.Command, args []string) error {
+		fresh, _ := c.Flags().GetBool("fresh")
+		prior := c.Context()
+		c.SetContext(context.WithValue(prior, freshKey{}, fresh))
+		defer c.SetContext(prior)
+		return run(c, args)
+	}
+	return cmd
+}
+
 type commandRequest struct {
 	Path  []string
 	Args  []string
@@ -55,6 +70,7 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 	if run == nil {
 		return cmd
 	}
+	cmd.Flags().Bool("fresh", false, "index the caller's latest changes before answering")
 	cmd.RunE = func(c *cobra.Command, args []string) error {
 		if c.Context().Value(daemonOwnerKey{}) != nil {
 			return run(c, args)
@@ -64,7 +80,8 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 			return err
 		}
 		connect := daemon.ConnectOrReadLock
-		if path[0] == "sync" {
+		fresh, _ := c.Flags().GetBool("fresh")
+		if path[0] == "sync" || fresh {
 			connect = daemon.ConnectOrLock
 		}
 		client, lock, err := connect(c.Context(), cfg.ResolveDBPath(dbPath))
@@ -86,6 +103,12 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 			prior := c.Context()
 			c.SetContext(context.WithValue(context.WithValue(prior, commandConfigKey{}, &copy), directLeaseKey{}, true))
 			defer c.SetContext(prior)
+			if fresh && path[0] != "sync" {
+				log := func(string, ...any) {}
+				if err := RunSync(c.Context(), &copy, repoPaths(&copy), false, false, log, log); err != nil {
+					return err
+				}
+			}
 			return run(c, args)
 		}
 		request := commandRequest{Path: path, Args: args, Flags: map[string]string{}}
@@ -98,7 +121,7 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 		if roots := repoPaths(cfg); len(roots) > 0 {
 			view = roots[0]
 		}
-		reply, callErr := client.Call(c.Context(), daemon.Request{Operation: "command", ViewRoot: view, Payload: payload})
+		reply, callErr := client.Call(c.Context(), daemon.Request{Operation: "command", ViewRoot: view, Payload: payload, Fresh: fresh})
 		var out commandOutput
 		if len(reply.Payload) > 0 {
 			if err := json.Unmarshal(reply.Payload, &out); err != nil {
@@ -106,6 +129,14 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 			}
 			fmt.Fprint(c.OutOrStdout(), out.Out)
 			fmt.Fprint(c.ErrOrStderr(), out.Err)
+		}
+		if path[0] == "status" {
+			printDaemonJobStatus(c.OutOrStdout(), reply)
+		} else if fresh && reply.FileErrorCount > 0 {
+			fmt.Fprintf(c.ErrOrStderr(), "Indexing completed with %d file errors; failed files will be retried.\n", reply.FileErrorCount)
+			for _, failure := range reply.FileErrors {
+				fmt.Fprintf(c.ErrOrStderr(), "  %s: %s\n", failure.Path, failure.Message)
+			}
 		}
 		return callErr
 	}

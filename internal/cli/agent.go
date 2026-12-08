@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -186,7 +185,7 @@ falls back to single-turn keyword-based context selection.`,
 			}
 
 			query := strings.Join(args, " ")
-			resp, err := planner.Ask(context.Background(), query)
+			resp, err := planner.Ask(cmd.Context(), query)
 			if err != nil {
 				return fmt.Errorf("planner query failed: %w", err)
 			}
@@ -237,7 +236,7 @@ func newAgentDesignCmd() *cobra.Command {
 			}
 
 			query := strings.Join(args, " ")
-			resp, err := designer.Ask(context.Background(), query)
+			resp, err := designer.Ask(cmd.Context(), query)
 			if err != nil {
 				return fmt.Errorf("designer query failed: %w", err)
 			}
@@ -288,7 +287,7 @@ func newAgentReviewCmd() *cobra.Command {
 
 			diff, _ := cmd.Flags().GetString("diff")
 			if diff != "" {
-				resp, err := reviewer.ReviewDiff(context.Background(), diff, repoPaths...)
+				resp, err := reviewer.ReviewDiff(cmd.Context(), diff, repoPaths...)
 				if err != nil {
 					return fmt.Errorf("review diff failed: %w", err)
 				}
@@ -301,7 +300,7 @@ func newAgentReviewCmd() *cobra.Command {
 			}
 
 			query := strings.Join(args, " ")
-			resp, err := reviewer.Ask(context.Background(), query)
+			resp, err := reviewer.Ask(cmd.Context(), query)
 			if err != nil {
 				return fmt.Errorf("reviewer query failed: %w", err)
 			}
@@ -352,7 +351,7 @@ func newAgentAskCmd() *cobra.Command {
 			}
 
 			query := strings.Join(args, " ")
-			resp, err := asker.Ask(context.Background(), query)
+			resp, err := asker.Ask(cmd.Context(), query)
 			if err != nil {
 				return fmt.Errorf("ask query failed: %w", err)
 			}

@@ -35,6 +35,7 @@ func prepareWorkerOwners(ctx context.Context, projects []worker.Project,
 			return nil, nil, fmt.Errorf("project %s: %w", p.Name, err)
 		}
 		o.index = index
+		o.meetings = meetings
 		owners[p.ConfigDir] = o
 		o.vectors, err = openVectorStore(o.cfg, vectorGraphView(o.graph), o.graph.WriteBranch(), nil)
 		if err != nil {
@@ -71,9 +72,8 @@ func prepareWorkerOwners(ctx context.Context, projects []worker.Project,
 			if meetings == nil {
 				return fmt.Errorf("meeting handler not configured")
 			}
-			o.write.Lock()
-			defer o.write.Unlock()
-			return meetings(context.WithValue(ctx, daemonOwnerKey{}, o), o.cfg)
+			_, err := o.handle(ctx, daemon.Request{Operation: "meetings"})
+			return err
 		},
 	}
 	return runner, closeAll, nil
