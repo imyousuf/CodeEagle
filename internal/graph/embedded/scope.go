@@ -303,6 +303,10 @@ func OpenReadWriteWithScopes(cfg *config.Config, repoPaths []string, dbPathOverr
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store: %w", err)
 	}
+	if err := store.includeDirtyLayer(repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
+	}
 	return store, current, nil
 }
 
@@ -323,6 +327,10 @@ func OpenReadOnlyWithScopes(cfg *config.Config, repoPaths []string, dbPathOverri
 	store, err := NewReadOnlyBranchStore(path, current, appendScopes(read, extra...))
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store (read-only): %w", err)
+	}
+	if err := store.includeDirtyLayer(repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
 	}
 	return store, current, nil
 }

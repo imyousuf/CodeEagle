@@ -3,6 +3,8 @@ package embedded_test
 import (
 	"context"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"testing"
 )
@@ -75,8 +77,23 @@ func TestMultiScopeFallbackAndPrecedence(t *testing.T) {
 }
 
 func TestMultiScopeShadowBeforeFilters(t *testing.T) {
-	t.Skip("enabled by p3-mask")
 	_, b := scopeFixture(t)
+	// Exercise the layer replacement for the old materialized overlay. The
+	// no-manifest search behavior remains pinned by its characterization suite.
+	ctx := context.Background()
+	n, err := b.GetNode(ctx, "abcd0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bk := b.LayerStorage()
+	file := layers.File{Blob: "blob", ParserVersion: "test/v1", ConfigHash: "cfg"}
+	m := layers.Manifest{Metadata: layers.Metadata{Scope: "feature", RepositoryID: "repo"}, Files: map[string]layers.File{"new.go": file, "old.go": {Deleted: true}}}
+	if err := bk.Cache().Put(ctx, layers.CacheKey(m.Metadata, "new.go", file), &parsecache.Entry{FilePath: "new.go", Nodes: []*graph.Node{n}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := layers.NewStore(bk).Replace(ctx, m, 0); err != nil {
+		t.Fatal(err)
+	}
 	exported := true
 	for name, f := range map[string]graph.NodeFilter{
 		"exported": {Exported: &exported}, "properties": {Properties: map[string]string{"version": "old"}},

@@ -19,6 +19,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/parser/golang"
@@ -91,6 +92,41 @@ func (f *fixture) sync(t *testing.T, dir string) {
 	registry := parser.NewRegistry()
 	registry.Register(golang.NewParser())
 	registry.Register(markdown.NewParser())
+	id, err := gitutil.ResolveIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.CommittedScope() != "main" {
+		ctx := context.Background()
+		backend := s.LayerStorage()
+		manifests := layers.NewStore(backend)
+		builder := layers.Builder{Cache: backend.Cache(), RepositoryID: id.RepositoryID, Select: func(path string) (parser.Parser, string, string) {
+			p, ok := registry.ParserForFile(path)
+			if !ok {
+				return nil, "", ""
+			}
+			return p, string(p.Language()) + "/v1", "e2e"
+		}}
+		head := git(t, dir, "rev-parse", "HEAD")
+		committed, err := builder.Committed(ctx, dir, id.CommittedScope(), f.repo.MainCommit, head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirty, err := builder.Dirty(ctx, dir, id.DirtyScope(), head)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []layers.Manifest{committed, dirty} {
+			meta, err := manifests.Metadata(ctx, m.Scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manifests.Replace(ctx, m, meta.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return
+	}
 	nonGit := map[string]bool{}
 	if !indexer.IsGitRepo(dir) {
 		nonGit[dir] = true
@@ -131,12 +167,20 @@ func (noVectors) StaleInLastSearch() int                                    { re
 var baseline = []string{"ViewCaller@view.go", "ViewDeleted@deleted.go", "ViewKept@kept.go", "ViewRemoved@view.go", "ViewRenamed@rename.go"}
 
 func (f *fixture) assertView(t *testing.T, dir string, want []string, call bool, document ...string) {
+	f.assertViewReads(t, dir, want, call, true, document...)
+}
+func (f *fixture) assertViewReads(t *testing.T, dir string, want []string, call, checkCalls bool, document ...string) {
 	t.Helper()
 	wantDoc := "ViewManual.md"
 	if len(document) > 0 {
 		wantDoc = document[0]
 	}
 	branch, reads := gitutil.BuildReadBranches([]string{dir})
+	id, err := gitutil.ResolveIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads = append([]string{id.DirtyScope()}, reads...)
 	s, err := embedded.NewReadOnlyBranchStore(f.db, branch, reads)
 	if err != nil {
 		t.Fatal(err)
@@ -197,6 +241,9 @@ func (f *fixture) assertView(t *testing.T, dir string, want []string, call bool,
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) != 1 || !strings.Contains(lines[0], " doc "+wantDoc) {
 		t.Errorf("find output: %q", out)
+	}
+	if !checkCalls {
+		return
 	}
 	var caller *graph.Node
 	for _, n := range ns {
@@ -347,13 +394,17 @@ func mutate(t *testing.T, dir, op string) ([]string, bool) {
 }
 
 func TestChangedViews(t *testing.T) {
+	testChangedViews(t, false)
+}
+
+// Cross-file assertions are retained here until p3-edges resolves references.
+func TestChangedViewCalls(t *testing.T) { testChangedViews(t, true) }
+func testChangedViews(t *testing.T, checkCalls bool) {
 	for _, mode := range []string{"branch", "attached", "detached", "dirty"} {
 		for _, op := range []string{"functions", "files", "drop_call"} {
 			t.Run(mode+"/"+op, func(t *testing.T) {
-				if op == "drop_call" {
+				if op == "drop_call" || checkCalls {
 					t.Skip("enabled by p3-edges")
-				} else {
-					t.Skip("enabled by p3-mask")
 				}
 				f := newFixture(t)
 				f.sync(t, f.repo.Dir)
@@ -379,9 +430,9 @@ func TestChangedViews(t *testing.T) {
 					git(t, dir, "commit", "-qm", "view mutation")
 				}
 				f.sync(t, dir)
-				f.assertView(t, dir, want, call, wantDoc)
+				f.assertViewReads(t, dir, want, call, checkCalls, wantDoc)
 				f.sync(t, dir)
-				f.assertView(t, dir, want, call, wantDoc)
+				f.assertViewReads(t, dir, want, call, checkCalls, wantDoc)
 				if mode == "branch" {
 					git(t, dir, "checkout", "-q", "main")
 				}

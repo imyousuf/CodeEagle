@@ -9,6 +9,7 @@ package search
 
 import (
 	"context"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
@@ -53,6 +54,24 @@ var (
 // KeywordSearch finds nodes whose names carry the query's words, among the
 // node types the vector index embeds.
 func KeywordSearch(ctx context.Context, store graph.Store, query string) *Keywords {
+	if s, ok := store.(*embedded.BranchStore); ok {
+		var result *Keywords
+		err := s.Snapshot(ctx, func(ctx context.Context) error {
+			active, err := s.HasLayers(ctx)
+			if err != nil {
+				return err
+			}
+			if active {
+				ctx = kitsearch.WithCandidates(ctx, kitsearch.ScanCandidates)
+			}
+			result = kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable)
+			return nil
+		})
+		if err != nil {
+			return &Keywords{Hits: map[string]*KeywordResult{}, Terms: QueryTerms(query)}
+		}
+		return result
+	}
 	return kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable)
 }
 
@@ -66,5 +85,55 @@ func Hybrid(ctx context.Context, store graph.Store, vs VectorSearcher, query str
 	if opts.Boost == nil {
 		opts.Boost = CodeNodeTypes
 	}
+	if s, ok := store.(*embedded.BranchStore); ok {
+		var result *HybridResult
+		err := s.Snapshot(ctx, func(ctx context.Context) error {
+			active, err := s.HasLayers(ctx)
+			if err != nil {
+				return err
+			}
+			if active {
+				ctx = kitsearch.WithCandidates(ctx, kitsearch.ScanCandidates)
+				if vs != nil {
+					vs = maskedVectors{VectorSearcher: vs, store: s}
+				}
+			}
+			result, err = kitsearch.Hybrid(ctx, store, vs, query, opts)
+			return err
+		})
+		return result, err
+	}
 	return kitsearch.Hybrid(ctx, store, vs, query, opts)
+}
+
+type maskedVectors struct {
+	VectorSearcher
+	store *embedded.BranchStore
+}
+
+func (v maskedVectors) Search(ctx context.Context, q string, k int) ([]Hit, error) {
+	hits, err := v.VectorSearcher.Search(ctx, q, k)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Hit, 0, len(hits))
+	for _, h := range hits {
+		if h.Node == nil {
+			continue
+		}
+		n, err := v.store.GetNode(ctx, h.Node.ID)
+		if err != nil {
+			continue
+		}
+		masked, err := v.store.LayerOwnsPath(ctx, n.FilePath)
+		if err != nil {
+			return nil, err
+		}
+		if masked || vectorstore.EmbeddableText(h.Node) != vectorstore.EmbeddableText(n) {
+			continue
+		}
+		h.Node = n
+		out = append(out, h)
+	}
+	return out, nil
 }

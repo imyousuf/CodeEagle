@@ -1,7 +1,8 @@
 # View correctness
 
-These tests use disposable synthrepo repositories and the real SyncFiles,
-Go/markdown parsers, Badger BranchStore and calls linker. They never invoke a
+These tests use disposable synthrepo repositories and the real SyncFiles for
+main, Go/markdown parsers, Badger BranchStore and calls linker. Other views use
+the landed committed/dirty layer builders and publish manifests. They never invoke a
 model. The fixture adds uniquely named symbols to the generated multilingual
 repository; the assertions deliberately focus on Go and markdown.
 
@@ -17,8 +18,8 @@ Enable the gates in these activities, preserving the expected results:
 
 | Activity | Tests |
 | --- | --- |
-| p3-mask | Changed functions/files in branch, attached, detached and dirty views; multi-scope filters |
-| p3-edges | Dropped calls in all four views |
+| p3-mask (enabled) | Changed functions/files in branch, attached, detached and dirty views; multi-scope filters |
+| p3-edges | Dropped calls and preserved cross-file calls after function/file edits in all four views |
 | p3-advance | Main deletes a symbol and branch keeps the symbol and its incoming call |
 
 The later gates include their earlier identity/layer prerequisites. Each gated
@@ -31,6 +32,9 @@ When p2-search introduces find_symbol and refs, extend the centralized
 assertView read adapter with those public tools: find_symbol must return the
 same exact function/path set, and refs for ViewKept must return only ViewCaller
 when call is true, otherwise no callers. Those APIs do not exist in p0; no
-mock command or passing placeholder stands in for them.
+mock command or passing placeholder stands in for them. Cross-file preservation
+assertions are retained in TestChangedViewCalls; node/file cases run all query,
+keyword, rag and CLI find assertions without depending on p3-edges. Production
+sync activation and migration of old full branch scopes belongs to p3-advance.
 
 Run: go test -race -count=1 ./internal/e2e/... ./internal/graph/...

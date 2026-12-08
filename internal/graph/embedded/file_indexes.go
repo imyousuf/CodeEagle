@@ -151,11 +151,38 @@ func edgeWithOwner(e *graph.Edge, path string) *graph.Edge {
 // Dependency-index reads are explicitly write-scope-only. They are intended
 // for the linker before ReplaceFile, not overlay query APIs (p3-mask).
 func (s *BranchStore) readEntries(ctx context.Context, family, direction, value string) ([]FileIndexEntry, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		for _, scope := range v.scopes {
+			if scope.name != s.writeBranch || scope.index == nil {
+				continue
+			}
+			var out []FileIndexEntry
+			for _, n := range scope.index.Nodes() {
+				refs, syms := nodeEntries(n)
+				entries := refs
+				if family == prefixSym {
+					entries = syms
+				}
+				for _, entry := range entries {
+					if (direction == "name" && entry.Name == value) || (direction == "file" && entry.FilePath == value) {
+						out = append(out, entry)
+					}
+				}
+			}
+			return out, nil
+		}
+	}
 	if err := validateIndexComponents(s.writeBranch, value); err != nil {
 		return nil, err
 	}
 	var out []FileIndexEntry
-	err := s.read(ctx, func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		return visitEntries(txn, fileIndexKey(family, s.writeBranch, direction, value), func(e FileIndexEntry) error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -191,11 +218,24 @@ func ownedEdgeIDs(txn *badger.Txn, scope, path string) ([]string, error) {
 	return ids, nil
 }
 func (s *BranchStore) OwnedEdges(ctx context.Context, path string) ([]*graph.Edge, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		for _, scope := range v.scopes {
+			if scope.name == s.writeBranch && scope.index != nil {
+				return scope.index.Edges(path), nil
+			}
+		}
+	}
 	if err := validateIndexComponents(s.writeBranch, path); err != nil {
 		return nil, err
 	}
 	var out []*graph.Edge
-	err := s.read(ctx, func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		ids, err := ownedEdgeIDs(txn, s.writeBranch, path)
 		if err != nil {
 			return err

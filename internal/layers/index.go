@@ -75,7 +75,21 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 	}
 	return i, nil
 }
-func (i *Index) Metadata() Metadata            { return i.meta }
+func (i *Index) Metadata() Metadata { return i.meta }
+
+// Nodes returns independent node values in stable ID order.
+func (i *Index) Nodes() []*graph.Node {
+	ids := make([]string, 0, len(i.nodes))
+	for id := range i.nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]*graph.Node, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, i.Node(id))
+	}
+	return out
+}
 func (i *Index) Files() map[string]File        { return maps.Clone(i.files) }
 func (i *Index) File(path string) (File, bool) { f, ok := i.files[path]; return f, ok }
 func (i *Index) Node(id string) *graph.Node {

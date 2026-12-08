@@ -177,6 +177,15 @@ func (i *Index) Candidates(ctx context.Context, store graph.Store, terms []strin
 	if !ok {
 		return nil, nil
 	}
+	// Physical postings do not encode path masks or parser-cache versions.
+	// Let KeywordCandidates scan the visible graph in the request snapshot.
+	layered, err := s.HasLayers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if layered {
+		return nil, nil
+	}
 	gens, err := s.ScopeGenerations(ctx)
 	if err != nil {
 		return nil, err

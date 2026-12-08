@@ -77,7 +77,7 @@ func TestCacheHitBranchBuildAndTimings(t *testing.T) {
 			if index.Node(nodes[0].ID).Name != "Symbol" {
 				t.Fatal("index was mutable")
 			}
-			stats, err := g.View("new-branch", []string{"new-branch"}).Stats(ctx)
+			stats, err := g.PhysicalView("new-branch", []string{"new-branch"}).Stats(ctx)
 			if err != nil || stats.NodeCount != 0 || stats.EdgeCount != 0 {
 				t.Fatalf("materialized layer: %+v %v", stats, err)
 			}
