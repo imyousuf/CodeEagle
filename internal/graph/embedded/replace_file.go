@@ -91,6 +91,9 @@ func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMuta
 
 func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path string, nodes []*graph.Node, edges []*graph.Edge) ([]fileMutation, error) {
 	b := s.writeBranch
+	if err := validateIndexComponents(b, path); err != nil {
+		return nil, err
+	}
 	var out []fileMutation
 	deleted := make(map[string]bool)
 	del := func(key []byte) {
@@ -115,8 +118,21 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 	edgeIndexes := func(e *graph.Edge, visit func([]byte)) {
 		visit(indexEdgeKey(b, e.SourceID, e.Type, e.ID))
 		visit(indexReverseEdgeKey(b, e.TargetID, e.Type, e.ID))
+		if owner := e.Properties[PropOwnerPath]; owner != "" {
+			visit(fileIndexKey(prefixOwner, b, owner, e.ID))
+		}
 	}
 	edgeIDs := make(map[string]bool)
+	if err := removeFileEntries(txn, b, path, "", del); err != nil {
+		return nil, err
+	}
+	owned, err := ownedEdgeIDs(txn, b, path)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range owned {
+		edgeIDs[id] = true
+	}
 	ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxFile, b, path)))
 	if err != nil {
 		return nil, err
@@ -168,6 +184,9 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		old, err := getNodeInTxn(txn, b, n.ID)
 		if err == nil {
 			nodeIndexes(old, del)
+			if err := removeFileEntries(txn, b, old.FilePath, old.ID, del); err != nil {
+				return nil, err
+			}
 		} else if !errors.Is(err, badger.ErrKeyNotFound) {
 			return nil, err
 		}
@@ -175,6 +194,9 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		// output; consolidate them below before applying the plan.
 		set(nodeKey(b, n.ID), data)
 		nodeIndexes(n, func(k []byte) { set(k, nil) })
+		if err := putNodeEntries(b, n, set); err != nil {
+			return nil, err
+		}
 	}
 	for _, e := range edges {
 		if err := ctx.Err(); err != nil {
@@ -182,6 +204,10 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		}
 		if e == nil {
 			return nil, fmt.Errorf("replace file %s: nil edge", path)
+		}
+		e = edgeWithOwner(e, path)
+		if err := validateIndexComponents(e.ID, e.Properties[PropOwnerPath]); err != nil {
+			return nil, err
 		}
 		data, err := json.Marshal(e)
 		if err != nil {

@@ -13,7 +13,7 @@ import (
 
 // exportRecord is the JSON-lines format for export/import.
 type exportRecord struct {
-	Kind   string          `json:"kind"`             // "node" or "edge"
+	Kind   string          `json:"kind"`             // "node", "edge", or "reference"
 	Branch string          `json:"branch,omitempty"` // branch name (empty for legacy exports)
 	Data   json.RawMessage `json:"data"`
 }
@@ -63,7 +63,15 @@ func (s *BranchStore) ExportBranch(_ context.Context, w io.Writer, branch string
 				return fmt.Errorf("encode edge: %w", err)
 			}
 		}
-		return nil
+		// References outlive linker edits to node properties. Export one
+		// direction only; import recreates both indexes.
+		return visitEntries(txn, fileIndexKey(prefixRef, branch, "file"), func(e FileIndexEntry) error {
+			data, err := json.Marshal(e)
+			if err != nil {
+				return err
+			}
+			return enc.Encode(exportRecord{Kind: "reference", Branch: branch, Data: data})
+		})
 	})
 }
 
@@ -215,6 +223,22 @@ func (s *BranchStore) importRecord(ctx context.Context, rec exportRecord, branch
 	defer func() { s.writeBranch = origBranch }()
 
 	switch rec.Kind {
+	case "reference":
+		var e FileIndexEntry
+		if err := json.Unmarshal(rec.Data, &e); err != nil {
+			return err
+		}
+		if err := validateIndexComponents(branch, e.Name, e.FilePath, e.NodeID, e.Kind); err != nil {
+			return err
+		}
+		return s.db.Update(func(txn *badger.Txn) error {
+			for _, key := range entryKeys(prefixRef, branch, e) {
+				if err := txn.Set(key, rec.Data); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	case "node":
 		var node graph.Node
 		if err := json.Unmarshal(rec.Data, &node); err != nil {

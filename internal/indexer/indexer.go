@@ -318,6 +318,14 @@ func (idx *Indexer) indexContent(ctx context.Context, filePath string, content [
 	}
 
 	// Prepare timestamps before publishing the parsed file.
+	// Parser edges belong to this file even when both endpoints are shared
+	// package nodes. Preserve that ownership on the per-node fallback too.
+	for _, edge := range result.Edges {
+		if edge.Properties == nil {
+			edge.Properties = make(map[string]string)
+		}
+		edge.Properties["owner_path"] = relPath
+	}
 	for _, node := range result.Nodes {
 		node.UpdatedAt = updatedAt
 	}

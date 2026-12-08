@@ -179,6 +179,20 @@ func (s *BranchStore) AddNode(_ context.Context, node *graph.Node) error {
 		return fmt.Errorf("marshal node: %w", err)
 	}
 	return s.db.Update(func(txn *badger.Txn) error {
+		var changes []fileMutation
+		if old, err := getNodeInTxn(txn, b, node.ID); err == nil {
+			if err := removeFileEntries(txn, b, old.FilePath, old.ID, func(k []byte) { changes = append(changes, fileMutation{key: k, remove: true}) }); err != nil {
+				return err
+			}
+		}
+		if err := putNodeEntries(b, node, func(k, v []byte) { changes = append(changes, fileMutation{key: k, value: v}) }); err != nil {
+			return err
+		}
+		for _, m := range changes {
+			if err := m.apply(txn); err != nil {
+				return err
+			}
+		}
 		if err := txn.Set(nodeKey(b, node.ID), data); err != nil {
 			return err
 		}
@@ -267,6 +281,17 @@ func deleteNodeInTxn(txn *badger.Txn, branch, id string) error {
 	node, err := getNodeInTxn(txn, branch, id)
 	if err != nil {
 		return err
+	}
+	var indexErr error
+	if err := removeFileEntries(txn, branch, node.FilePath, id, func(key []byte) {
+		if indexErr == nil {
+			indexErr = txn.Delete(key)
+		}
+	}); err != nil {
+		return err
+	}
+	if indexErr != nil {
+		return indexErr
 	}
 	// Delete forward edges (this node as source).
 	edgeIDs, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxEdge, branch, id)))
@@ -410,18 +435,48 @@ func (s *BranchStore) QueryNodes(_ context.Context, filter graph.NodeFilter) ([]
 
 func (s *BranchStore) AddEdge(_ context.Context, edge *graph.Edge) error {
 	b := s.writeBranch
-	data, err := json.Marshal(edge)
-	if err != nil {
-		return fmt.Errorf("marshal edge: %w", err)
+	if edge == nil {
+		return fmt.Errorf("add edge: nil edge")
 	}
 	return s.db.Update(func(txn *badger.Txn) error {
+		owner := ""
+		if source, err := getNodeFromBranches(txn, s.readBranches, edge.SourceID); err == nil {
+			owner = source.FilePath
+		}
+		edge := edgeWithOwner(edge, owner)
+		if err := validateIndexComponents(b, edge.ID, edge.Properties[PropOwnerPath]); err != nil {
+			return err
+		}
+		data, err := json.Marshal(edge)
+		if err != nil {
+			return fmt.Errorf("marshal edge: %w", err)
+		}
+		if old, err := getEdgeInTxn(txn, b, edge.ID); err == nil {
+			if err := txn.Delete(indexEdgeKey(b, old.SourceID, old.Type, old.ID)); err != nil {
+				return err
+			}
+			if err := txn.Delete(indexReverseEdgeKey(b, old.TargetID, old.Type, old.ID)); err != nil {
+				return err
+			}
+			if path := old.Properties[PropOwnerPath]; path != "" {
+				if err := txn.Delete(fileIndexKey(prefixOwner, b, path, old.ID)); err != nil {
+					return err
+				}
+			}
+		}
 		if err := txn.Set(edgeKey(b, edge.ID), data); err != nil {
 			return err
 		}
 		if err := txn.Set(indexEdgeKey(b, edge.SourceID, edge.Type, edge.ID), nil); err != nil {
 			return err
 		}
-		return txn.Set(indexReverseEdgeKey(b, edge.TargetID, edge.Type, edge.ID), nil)
+		if err := txn.Set(indexReverseEdgeKey(b, edge.TargetID, edge.Type, edge.ID), nil); err != nil {
+			return err
+		}
+		if path := edge.Properties[PropOwnerPath]; path != "" {
+			return txn.Set(fileIndexKey(prefixOwner, b, path, edge.ID), nil)
+		}
+		return nil
 	})
 }
 
@@ -446,6 +501,11 @@ func deleteEdgeInTxn(txn *badger.Txn, branch, id string) error {
 	}
 	_ = txn.Delete(indexEdgeKey(branch, edge.SourceID, edge.Type, edge.ID))
 	_ = txn.Delete(indexReverseEdgeKey(branch, edge.TargetID, edge.Type, edge.ID))
+	if owner := edge.Properties[PropOwnerPath]; owner != "" {
+		if err := txn.Delete(fileIndexKey(prefixOwner, branch, owner, id)); err != nil {
+			return err
+		}
+	}
 	return txn.Delete(edgeKey(branch, id))
 }
 
@@ -629,6 +689,9 @@ func (s *BranchStore) DeleteByBranch(branch string) error {
 		prefixIdxEdge + branch + ":",
 		prefixIdxReverseEdge + branch + ":",
 		prefixIdxRole + branch + ":",
+		string(fileIndexKey(prefixRef, branch)),
+		string(fileIndexKey(prefixSym, branch)),
+		string(fileIndexKey(prefixOwner, branch)),
 	}
 	for _, prefix := range prefixes {
 		if err := s.deleteKeysByPrefix([]byte(prefix)); err != nil {

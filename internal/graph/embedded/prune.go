@@ -178,6 +178,39 @@ func (f *pruneFilter) keep(item *badger.Item) bool {
 func (f *pruneFilter) keepKey(item *badger.Item) bool {
 	key := string(item.Key())
 	b := f.branch + ":"
+	for _, family := range []string{prefixRef, prefixSym} {
+		if strings.HasPrefix(key, string(fileIndexKey(family, f.branch))) {
+			var e FileIndexEntry
+			if err := item.Value(func(v []byte) error { return json.Unmarshal(v, &e) }); err != nil {
+				return true
+			}
+			if f.dropped(e.NodeID) {
+				f.indexes.Add(1)
+				return false
+			}
+			return true
+		}
+	}
+	if strings.HasPrefix(key, string(fileIndexKey(prefixOwner, f.branch))) {
+		parts := strings.Split(strings.TrimSuffix(key, "\x00"), "\x00")
+		id := parts[len(parts)-1]
+		keep := true
+		_ = f.src.View(func(txn *badger.Txn) error {
+			e, err := getEdgeInTxn(txn, f.branch, id)
+			if err != nil {
+				if errors.Is(err, badger.ErrKeyNotFound) {
+					keep = false
+				}
+				return nil
+			}
+			keep = !f.dropped(e.SourceID) && !f.dropped(e.TargetID)
+			return nil
+		})
+		if !keep {
+			f.indexes.Add(1)
+		}
+		return keep
+	}
 
 	if rest, ok := strings.CutPrefix(key, prefixNode+b); ok {
 		return !f.dropped(rest)
