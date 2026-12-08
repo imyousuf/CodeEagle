@@ -20,6 +20,7 @@ const (
 	JobImageDescribe  JobType = "image-describe"
 	JobServiceSummary JobType = "service-summary"
 	JobLLMLink        JobType = "llm-link"
+	JobGlobalLink     JobType = "global-link"
 )
 
 // JobTypes lists every kind of work the queue dispatches.
@@ -27,7 +28,7 @@ const (
 // Dequeue scans one index prefix per type, so a type missing from this list is
 // enqueued and then never picked up. Adding a type means adding it here.
 func JobTypes() []JobType {
-	return []JobType{JobDocExtract, JobImageDescribe, JobServiceSummary, JobLLMLink}
+	return []JobType{JobDocExtract, JobImageDescribe, JobServiceSummary, JobLLMLink, JobGlobalLink}
 }
 
 // JobStatus represents the current state of a job.

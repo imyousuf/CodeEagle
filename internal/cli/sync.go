@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -47,9 +48,10 @@ import (
 type SyncOption func(*syncOptions)
 
 type syncOptions struct {
-	showProgress bool
-	showTimings  bool
-	timingsErr   io.Writer
+	afterCodeSync func(context.Context, *config.Config, *embedded.BranchStore) error
+	showProgress  bool
+	showTimings   bool
+	timingsErr    io.Writer
 }
 
 // WithTimings prints wall times for every sync phase through logFn.
@@ -178,13 +180,20 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		}
 	}
 
+	// Capture parser evidence before any file replacement or deletion.
+	var linkChanges *linker.Changes
+	var indexGraph graph.Store = store
+	if defaultModelScope(paths, currentBranch) {
+		linkChanges = linker.CaptureChanges(store)
+		indexGraph = linkChanges
+	}
 	// Create indexer.
 	idx := indexer.NewIndexer(indexer.IndexerConfig{
 		// A document that is also a transcript is marked as one, so meeting
 		// indexing can find it later and additionally extract who spoke and
 		// what was agreed. It stays in the documents index either way.
 		MarkTranscripts: cfg.Transcripts.Enabled,
-		GraphStore:      store,
+		GraphStore:      indexGraph,
 		ParserRegistry:  registry,
 		WatcherConfig:   wcfg,
 		RepoRoots:       paths,
@@ -212,14 +221,35 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 
 	// Run cross-service linker on full sync or when files changed.
 	timer.Start("linker")
-	if idx.HasChanges() || full {
+	if linkChanges != nil && (len(linkChanges.Paths()) > 0 || full) {
 		lnk := linker.NewLinker(store, nil, logFn, verboseMode)
-		if err := lnk.RunAll(cmdCtx); err != nil {
+		sources, err := linkChanges.Sources(cmdCtx)
+		if err != nil {
+			return fmt.Errorf("link dependencies: %w", err)
+		}
+		if err := lnk.RunScoped(cmdCtx, sources); err != nil {
 			warnFn("Warning: linker failed: %v", err)
+		}
+		qs, err := queue.Open(filepath.Join(cfg.ConfigDir, "queue.db"))
+		if err != nil {
+			return err
+		}
+		err = qs.QueueGlobalLink(currentBranch)
+		closeErr := qs.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 	}
 
 	// Queue-based enrichment for documents/images not yet processed.
+	if sopts.afterCodeSync != nil {
+		if err := sopts.afterCodeSync(cmdCtx, cfg, store); err != nil {
+			return err
+		}
+	}
 	timer.Start("summarize")
 	if err := queueModelWork(cmdCtx, cfg, store, paths); err != nil {
 		warnFn("Warning: queue model enrichment: %v", err)
@@ -289,7 +319,7 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	return nil
 }
 
-func newSyncCmd() *cobra.Command {
+func newSyncCmd(extraOptions ...SyncOption) *cobra.Command {
 	var full bool
 	var exportGraph bool
 	var importGraph bool
@@ -341,6 +371,7 @@ already-indexed images. Use --force with --faces-only to re-scan all images.`,
 			// Normal sync — delegate to RunSync.
 			paths := repoPaths(cfg)
 			syncOpts := []SyncOption{func(o *syncOptions) { o.timingsErr = errOut }}
+			syncOpts = append(syncOpts, extraOptions...)
 			if showTimings {
 				syncOpts = append(syncOpts, WithTimings())
 			}

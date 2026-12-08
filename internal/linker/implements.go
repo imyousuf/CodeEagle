@@ -185,6 +185,9 @@ func (l *Linker) linkNominalImplements(ctx context.Context, existing map[string]
 			continue
 		}
 		implStr := cls.Properties["implements"]
+		if !l.selected(cls) {
+			continue
+		}
 		if implStr == "" {
 			continue
 		}
@@ -267,6 +270,9 @@ func (l *Linker) linkPythonProtocol(ctx context.Context, existing map[string]boo
 	linked := 0
 	for _, cls := range classes {
 		if cls.Properties == nil || cls.Properties["bases"] == "" {
+			continue
+		}
+		if !l.selected(cls) {
 			continue
 		}
 

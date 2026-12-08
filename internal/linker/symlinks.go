@@ -19,6 +19,9 @@ func (l *Linker) linkSymlinks(ctx context.Context) (int, error) {
 		}
 
 		for _, n := range nodes {
+			if !l.selected(n) {
+				continue
+			}
 			if n.Properties == nil {
 				continue
 			}

@@ -49,6 +49,9 @@ func (l *Linker) linkDependencies(ctx context.Context) (int, error) {
 	resolved := 0
 
 	for _, dep := range deps {
+		if !l.selected(dep) {
+			continue
+		}
 		depName := dep.Name
 		if depName == "" {
 			continue
@@ -83,9 +86,10 @@ func (l *Linker) linkDependencies(ctx context.Context) (int, error) {
 			SourceID: consumerSvc.ID,
 			TargetID: providerSvc.ID,
 			Properties: map[string]string{
-				"kind":    "library_dependency",
-				"dep":     depName,
-				"version": dep.Properties["version"],
+				"kind":       "library_dependency",
+				"owner_path": dep.FilePath,
+				"dep":        depName,
+				"version":    dep.Properties["version"],
 			},
 		}
 		if err := l.store.AddEdge(ctx, edge); err != nil {

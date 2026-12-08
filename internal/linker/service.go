@@ -80,6 +80,44 @@ func (l *Linker) linkServices(ctx context.Context) (int, error) {
 	return linked, nil
 }
 
+// linkServiceFiles restores membership for selected files using only known
+// services. Service discovery remains global/background; a file replacement
+// must not leave an existing service's containment edges stale until then.
+func (l *Linker) linkServiceFiles(ctx context.Context) (int, error) {
+	files, err := l.store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodeFile})
+	if err != nil {
+		return 0, err
+	}
+	services, err := l.store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodeService})
+	if err != nil {
+		return 0, err
+	}
+	byGroup := map[string]*graph.Node{}
+	for _, s := range services {
+		group := topDir(s.FilePath)
+		if group == "" {
+			group = s.Name
+		}
+		byGroup[group] = s
+	}
+	linked := 0
+	for _, f := range files {
+		if !l.selected(f) {
+			continue
+		}
+		svc := byGroup[topDir(f.FilePath)]
+		if svc == nil {
+			continue
+		}
+		e := &graph.Edge{ID: graph.NewNodeID(string(graph.EdgeContains), svc.ID, f.ID), Type: graph.EdgeContains, SourceID: svc.ID, TargetID: f.ID, Properties: map[string]string{"owner_path": f.FilePath}}
+		if err := l.store.AddEdge(ctx, e); err != nil {
+			return linked, err
+		}
+		linked++
+	}
+	return linked, nil
+}
+
 // topDir extracts the top-level directory from a file path.
 // For "hypatia/src/main.py" it returns "hypatia".
 // For "main.py" (root level) it returns "(root)".

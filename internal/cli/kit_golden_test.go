@@ -25,7 +25,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/embedding"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 )
 
 // TestKitGolden pins what the CLI does end to end over a small fixture: the
@@ -45,13 +47,13 @@ func TestKitGolden(t *testing.T) {
 	// has another index to search beside its own.
 	fedDir := kitGoldenProject(t, root, "kitfed", filepath.Join("testdata", "kit_golden", "federated"), docsServer.URL, nil)
 	kitGoldenUseConfig(t, fedDir)
-	fedOut, fedErr := runKitCmd(t, newSyncCmd())
+	fedOut, fedErr := runKitCmd(t, newKitSettledSyncCmd())
 	checkKitGolden(t, root, "sync_federated.txt", kitSyncLines(fedOut, fedErr))
 
 	configDir := kitGoldenProject(t, root, "kitgolden", filepath.Join("testdata", "kit_golden", "fixture"), docsServer.URL, []string{fedDir})
 	kitGoldenUseConfig(t, configDir)
 
-	syncOut, syncErr := runKitCmd(t, newSyncCmd())
+	syncOut, syncErr := runKitCmd(t, newKitSettledSyncCmd())
 	checkKitGolden(t, root, "sync.txt", kitSyncLines(syncOut, syncErr))
 
 	graphDump := dumpKitGraph(t, filepath.Join(configDir, "graph.db"))
@@ -59,7 +61,7 @@ func TestKitGolden(t *testing.T) {
 	checkKitGolden(t, root, "vector.jsonl", dumpKitVectors(t, filepath.Join(configDir, "vec.db")))
 
 	// A second sync over unchanged files changes nothing.
-	again, againErr := runKitCmd(t, newSyncCmd())
+	again, againErr := runKitCmd(t, newKitSettledSyncCmd())
 	checkKitGolden(t, root, "sync_again.txt", kitSyncLines(again, againErr))
 	if got := dumpKitGraph(t, filepath.Join(configDir, "graph.db")); got != graphDump {
 		t.Errorf("a second sync over unchanged files changed the graph:\n%s", kitDiff(graphDump, got))
@@ -121,6 +123,17 @@ func TestKitGolden(t *testing.T) {
 	if len(probes) == 0 {
 		t.Error("the docs provider was never probed")
 	}
+}
+
+// Explicitly drain the same queued maintenance as `link` after code sync and
+// before vectors/statistics snapshot the settled graph. Ordinary sync never
+// opts into this integration-harness hook.
+func newKitSettledSyncCmd() *cobra.Command {
+	return newSyncCmd(func(o *syncOptions) {
+		o.afterCodeSync = func(ctx context.Context, cfg *config.Config, s *embedded.BranchStore) error {
+			return drainGlobalLinks(ctx, cfg, s, nil, false)
+		}
+	})
 }
 
 // kitGoldenEnv points HOME at a temporary directory and clears every variable
@@ -394,6 +407,7 @@ func dumpKitGraph(t *testing.T, dbPath string) string {
 		delete(v, "updated_at")
 		if props, ok := v["properties"].(map[string]any); ok {
 			delete(props, "graph_source")
+			delete(props, "linker_lane") // storage provenance, pinned separately
 		}
 		records = append(records, record{scope: scope, kind: kind, id: id, value: v})
 		c := counts[scope]
@@ -404,6 +418,27 @@ func dumpKitGraph(t *testing.T, dbPath string) string {
 		}
 		counts[scope] = c
 	})
+	// Legacy aggregate edges had no owner because their service source was
+	// pathless. The new owner identifies the reference file, without changing
+	// the relationship represented by this semantic compatibility snapshot.
+	pathless := map[string]bool{}
+	for _, r := range records {
+		if r.kind == "node" && r.value["file_path"] == "" {
+			pathless[r.id] = true
+		}
+	}
+	for _, r := range records {
+		if r.kind == "edge" {
+			if props, ok := r.value["properties"].(map[string]any); ok {
+				if source, ok := r.value["source_id"].(string); ok && pathless[source] {
+					delete(props, "owner_path")
+				}
+				if len(props) == 0 {
+					delete(r.value, "properties")
+				}
+			}
+		}
+	}
 	sort.Slice(records, func(i, j int) bool {
 		a, b := records[i], records[j]
 		if a.scope != b.scope {

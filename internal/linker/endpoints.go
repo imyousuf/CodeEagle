@@ -56,6 +56,9 @@ func (l *Linker) linkEndpoints(ctx context.Context) (int, error) {
 
 	linked := 0
 	for _, ep := range endpoints {
+		if !l.selected(ep) {
+			continue
+		}
 		// Resolve full path by checking for a prefix in the same directory tree.
 		path := ep.Properties["path"]
 		if path != "" {
@@ -78,10 +81,11 @@ func (l *Linker) linkEndpoints(ctx context.Context) (int, error) {
 
 		// Create EdgeExposes from service → endpoint.
 		edge := &graph.Edge{
-			ID:       graph.NewNodeID(string(graph.EdgeExposes), svc.ID, ep.ID),
-			Type:     graph.EdgeExposes,
-			SourceID: svc.ID,
-			TargetID: ep.ID,
+			ID:         graph.NewNodeID(string(graph.EdgeExposes), svc.ID, ep.ID),
+			Type:       graph.EdgeExposes,
+			SourceID:   svc.ID,
+			Properties: map[string]string{"owner_path": ep.FilePath},
+			TargetID:   ep.ID,
 		}
 		if err := l.store.AddEdge(ctx, edge); err != nil {
 			// Ignore duplicate edge errors.

@@ -67,6 +67,9 @@ func (l *Linker) linkAPICalls(ctx context.Context) (int, error) {
 	resolved := 0
 
 	for _, call := range apiCalls {
+		if !l.selected(call) {
+			continue
+		}
 		callPath := call.Properties["path"]
 		if callPath == "" {
 			continue
@@ -107,7 +110,8 @@ func (l *Linker) linkAPICalls(ctx context.Context) (int, error) {
 					SourceID: callerSvc.ID,
 					TargetID: endpointSvc.ID,
 					Properties: map[string]string{
-						"kind": "api_dependency",
+						"kind":       "api_dependency",
+						"owner_path": call.FilePath,
 					},
 				}
 				if err := l.store.AddEdge(ctx, depEdge); err == nil {
