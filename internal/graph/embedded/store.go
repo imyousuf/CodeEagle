@@ -3,8 +3,10 @@ package embedded
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/imyousuf/CodeEagle/internal/badgerutil"
@@ -34,7 +36,10 @@ type BranchStore struct {
 	path string
 	// borrowed marks a view over another store's handle, which that store
 	// owns and closes.
-	borrowed bool
+	borrowed   bool
+	closeOnce  sync.Once
+	closeErr   error
+	afterClose func() error
 }
 
 // View returns a store over the same database with its own write scope and
@@ -674,7 +679,13 @@ func (s *BranchStore) Close() error {
 	if s.borrowed {
 		return nil
 	}
-	return s.db.Close()
+	s.closeOnce.Do(func() {
+		s.closeErr = s.db.Close()
+		if s.afterClose != nil {
+			s.closeErr = errors.Join(s.closeErr, s.afterClose())
+		}
+	})
+	return s.closeErr
 }
 
 // DeleteByBranch removes all keys belonging to the given branch from the DB.

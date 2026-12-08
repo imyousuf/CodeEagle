@@ -385,12 +385,16 @@ ones, so recordings are processed in the order the meetings happened.
 indexed, rather than asking for one `watch` per project. Three things decide
 its shape:
 
-- **A project is the unit, not a directory.** A sync must run from the
-  project's root and against its configuration, because both decide which
-  graph is written and how paths are recorded. The worker therefore shells out
-  to `codeeagle sync` per project rather than indexing in-process: a sync
-  opens a BadgerDB and may talk to a model for minutes, and one project's
-  failure must not stop every other project being watched.
+- **One owner per database.** The worker loads each project's configuration
+  with an explicit root and runs sync in-process, with panic recovery around
+  jobs. It holds the graph and available vector handles for its lifetime.
+  An exclusive flock on the canonical database's `daemon.lock` prevents two
+  configurations from creating competing owners. Clients discover the owner's
+  versioned Unix socket through the database's `daemon.json`; direct access
+  requires acquiring the same lock. Shutdown drains requests, closes handles,
+  then releases the lock. Query, rag, status, sync and public verbs use the
+  socket while MCP graph tools use a read-only graph RPC adapter. Snapshot
+  generations and freshness waits are reserved for the snapshot phase.
 - **What is watched is the configured repositories, not the registry root.**
   A root may hold far more than it indexes — the home project's root is
   `~` while it indexes four directories under it — and two roots may nest.

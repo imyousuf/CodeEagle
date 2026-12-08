@@ -8,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -40,12 +39,12 @@ func newQueryDuplicatesCmd() *cobra.Command {
 Files are grouped by content hash and MIME type. Groups with fewer than
 --min-count files are excluded (default 2).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}

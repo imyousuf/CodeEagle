@@ -35,9 +35,19 @@ directories each of them indexes, and when one project's files have been quiet
 for a moment, runs that project's sync — from that project's directory, with
 that project's configuration.
 
-Each sync runs as a separate `codeeagle sync` process. That matters: a sync
-opens a database and may talk to a model for minutes, and if it fails, only
-that project is affected. The other projects carry on being watched.
+Sync runs in-process with the project's explicit configuration and root.
+The worker owns its graph and available vector handles until shutdown, and
+serves CLI and MCP reads over a Unix socket. Jobs recover parser panics as
+errors so other projects remain watched. A second worker naming an already
+owned database is refused, including when it uses a different configuration
+directory. Stop the existing owner before starting another one.
+
+Query, rag, status, sync, agent commands and find/brief/show use the owner
+when it is running. Without an owner they acquire its database lock for their
+direct operation. MCP graph tools acquire a direct handle for one operation
+when the worker is absent. Multi-step snapshot consistency and generation
+waits will be provided by the snapshot phase; this transport does not yet
+promise them.
 
 When `transcripts.jev_api_key` is set, each sync also relates what changed to
 the meetings that discussed it and refreshes those briefs, one bounded batch
@@ -49,6 +59,37 @@ syncs; `codeeagle relations` gets through it in one.
 ---
 
 ## 2. Registering more than one project
+
+### Database ownership protocol
+
+The daemon transport identifies a database by its canonical filesystem path,
+including symlink resolution. Ownership uses an exclusive `flock` on
+`<database>/daemon.lock`; two configuration directories naming the same
+database cannot create two owners. The lock file stays on disk after shutdown.
+Its presence does not mean a worker is running: the kernel lock is authoritative.
+
+The owner publishes `<ConfigDir>/codeeagle.sock` with mode `0600`. An endpoint
+record at `<database>/daemon.json` lets clients using another configuration
+directory find that socket. Stale sockets are removed only while the database
+lock is held. A live socket is never replaced. Shutdown stops requests and
+drains handlers, closes database handles, then releases the ownership lock.
+
+The wire format is one JSON request and response per Unix connection, with
+protocol version `1`. Requests carry an operation, repository identity, view
+root, optional paths, and an operation-specific payload. Responses carry a
+view, generation, pending-embedding count, payload, and any error. Generation
+and embedding freshness semantics belong to the snapshot activity; a zero
+generation currently makes no freshness promise, and `wait` reports that its
+generation handler is not yet available.
+
+Clients first try the registered daemon. Direct readers acquire a shared
+lock on `daemon.lock`, so parallel queries can coexist; direct writers and
+the daemon require an exclusive lock. When neither a live socket nor the lock
+is available, clients retry for up to three seconds (or the caller's earlier
+deadline) before reporting the unavailable owner. The MCP graph
+adapter holds a direct fallback handle for one operation. Public verbs use
+independent request state instead of a shared mutex; previously loaded briefs
+can still be shown while a direct writer is busy.
 
 The worker's list of projects is the registry at **`~/.codeeagle.conf`**. This
 is the file that makes multi-project work possible, and it is worth

@@ -98,12 +98,7 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 	// Open read-write store, waiting out a reader such as an agent's query:
 	// readers hold the database only while they run.
-	var currentBranch string
-	store, err := embedded.OpenWaiting(func() (*embedded.BranchStore, error) {
-		s, b, err := embedded.OpenReadWrite(cfg, paths, "")
-		currentBranch = b
-		return s, err
-	})
+	store, currentBranch, err := syncStore(cmdCtx, cfg, paths)
 	if err != nil {
 		return err
 	}
@@ -267,12 +262,12 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		logFn("[vector] Detecting embedding provider...")
 	}
 	vecGraph := vectorGraphView(store)
-	vs, vecErr := openVectorStore(cfg, vecGraph, currentBranch, logFn)
+	vs, closeVectors, vecErr := commandVectors(cmdCtx, cfg, vecGraph, currentBranch, true, logFn)
+	defer closeVectors()
 	if vecErr != nil {
 		warnFn("Warning: vector store: %v", vecErr)
 	}
 	if vs != nil {
-		defer vs.Close()
 		if err := syncVectorIndex(vs, cfg, full, vecGraph, idx.ChangedFiles(), logFn); err != nil {
 			warnFn("Warning: vector indexing failed: %v", err)
 		}
@@ -342,7 +337,7 @@ target branch for import.
 Use --faces-only to skip all indexing and only run face detection on
 already-indexed images. Use --force with --faces-only to re-scan all images.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -389,7 +384,7 @@ already-indexed images. Use --force with --faces-only to re-scan all images.`,
 	cmd.Flags().BoolVar(&importGraph, "import", false, "import a graph export file")
 	cmd.Flags().StringVar(&branch, "branch", "", "target branch for import (auto-detected if empty)")
 
-	return cmd
+	return routeCommand(cmd)
 }
 
 // ctx returns the command's context or a background context.

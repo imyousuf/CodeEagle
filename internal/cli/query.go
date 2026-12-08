@@ -10,7 +10,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -27,12 +26,12 @@ func newQueryCmd() *cobra.Command {
 		Use:   "query",
 		Short: "Query the knowledge graph directly",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -88,7 +87,7 @@ func newQueryCmd() *cobra.Command {
 	cmd.AddCommand(newQueryCoverageCmd())
 	cmd.AddCommand(newQueryDuplicatesCmd())
 
-	return cmd
+	return routeCommand(cmd)
 }
 
 func newQuerySymbolsCmd() *cobra.Command {
@@ -105,12 +104,12 @@ func newQuerySymbolsCmd() *cobra.Command {
 				return fmt.Errorf("--file is required")
 			}
 
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -253,12 +252,12 @@ func newQueryInterfaceCmd() *cobra.Command {
 				return fmt.Errorf("--name is required")
 			}
 
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -397,12 +396,12 @@ re-run with the id, or narrow with --node-type or --package.`,
 				return fmt.Errorf("--node is required")
 			}
 
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}

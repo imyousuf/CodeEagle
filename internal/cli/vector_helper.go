@@ -174,17 +174,17 @@ func reconcileRemoved(ctx context.Context, vs *vectorstore.VectorStore, limit in
 	return vs.Reconcile(ctx, limit)
 }
 
-// embedMissingMeetings embeds the meeting nodes the vector index lacks, after
-// a meetings run. It is best effort: if the index is held by another process,
-// does not exist yet or needs rebuilding, it does nothing and the next code
-// sync catches up. It never removes anything, because the meetings store sees
-// only meetings and everything else would look deleted to it.
-func embedMissingMeetings(cfg *config.Config, store *embedded.BranchStore, branch string, out io.Writer) {
-	vs, err := openVectorStore(cfg, store, branch, nil)
+// embedMissingMeetingsContext embeds the meeting nodes the vector index lacks,
+// after a meetings run. It is best effort: if the index is held by another
+// process, does not exist yet or needs rebuilding, it does nothing and the
+// next code sync catches up. It never removes anything, because the meetings
+// store sees only meetings and everything else would look deleted to it.
+func embedMissingMeetingsContext(ctx context.Context, cfg *config.Config, store *embedded.BranchStore, branch string, out io.Writer) {
+	vs, closeVectors, err := commandVectors(ctx, cfg, store, branch, true, nil)
+	defer closeVectors()
 	if err != nil || vs == nil {
 		return
 	}
-	defer vs.Close()
 	if loaded, err := vs.Load(); err != nil || !loaded || vs.NeedsReindex() {
 		return
 	}

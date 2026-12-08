@@ -53,7 +53,7 @@ Available agents:
 	agentCmd.AddCommand(newAgentReviewCmd())
 	agentCmd.AddCommand(newAgentAskCmd())
 
-	return agentCmd
+	return routeCommand(agentCmd)
 }
 
 // createLLMClient creates an LLM client from the config and environment.
@@ -118,7 +118,7 @@ where it iteratively queries the knowledge graph using tools. Otherwise, it
 falls back to single-turn keyword-based context selection.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -142,7 +142,7 @@ falls back to single-turn keyword-based context selection.`,
 				}
 			}
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -155,10 +155,11 @@ falls back to single-turn keyword-based context selection.`,
 
 			// Open vector store for RAG-optimized queries.
 			var plannerOpts []agents.PlannerOption
-			vs := openAgentVectorStore(cfg, store, currentBranch)
+			vs, closeVectors := commandAgentVectors(cmd.Context(), cfg, store, currentBranch)
+			defer closeVectors()
 			if vs != nil {
 				plannerOpts = append(plannerOpts, agents.WithVectorStore(vs))
-				defer vs.Close()
+				// Vector ownership is released by closeVectors.
 			}
 
 			planner := agents.NewPlanner(client, ctxBuilder, repoPaths, plannerOpts...)
@@ -205,7 +206,7 @@ func newAgentDesignCmd() *cobra.Command {
 		Short: "Ask the design agent a question",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -216,7 +217,7 @@ func newAgentDesignCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -228,10 +229,8 @@ func newAgentDesignCmd() *cobra.Command {
 			}
 			ctxBuilder := agents.NewContextBuilder(store, repoPaths...)
 
-			vs := openAgentVectorStore(cfg, store, currentBranch)
-			if vs != nil {
-				defer vs.Close()
-			}
+			vs, closeVectors := commandAgentVectors(cmd.Context(), cfg, store, currentBranch)
+			defer closeVectors()
 			designer := agents.NewDesigner(client, ctxBuilder, vs)
 			if verbose {
 				designer.SetVerbose(true, agentLogger())
@@ -257,7 +256,7 @@ func newAgentReviewCmd() *cobra.Command {
 		Short: "Ask the code review agent a question",
 		Args:  cobra.MinimumNArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -268,7 +267,7 @@ func newAgentReviewCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -280,10 +279,8 @@ func newAgentReviewCmd() *cobra.Command {
 			}
 			ctxBuilder := agents.NewContextBuilder(store, repoPaths...)
 
-			vs := openAgentVectorStore(cfg, store, currentBranch)
-			if vs != nil {
-				defer vs.Close()
-			}
+			vs, closeVectors := commandAgentVectors(cmd.Context(), cfg, store, currentBranch)
+			defer closeVectors()
 			reviewer := agents.NewReviewer(client, ctxBuilder, vs)
 			if verbose {
 				reviewer.SetVerbose(true, agentLogger())
@@ -324,7 +321,7 @@ func newAgentAskCmd() *cobra.Command {
 		Short: "Ask a question about the indexed codebase",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -335,7 +332,7 @@ func newAgentAskCmd() *cobra.Command {
 			}
 			defer client.Close()
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -347,10 +344,8 @@ func newAgentAskCmd() *cobra.Command {
 			}
 			ctxBuilder := agents.NewContextBuilder(store, repoPaths...)
 
-			vs := openAgentVectorStore(cfg, store, currentBranch)
-			if vs != nil {
-				defer vs.Close()
-			}
+			vs, closeVectors := commandAgentVectors(cmd.Context(), cfg, store, currentBranch)
+			defer closeVectors()
 			asker := agents.NewAsker(client, ctxBuilder, vs, repoPaths...)
 			if verbose {
 				asker.SetVerbose(true, agentLogger())

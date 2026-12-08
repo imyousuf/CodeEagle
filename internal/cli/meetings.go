@@ -127,8 +127,8 @@ meetings costs nothing for the ones already done.`,
 					pipeline.closeVectors()
 					pipeline.closeVectors = nil
 				}
-				embedMissingMeetings(pipeline.cfg, pipeline.store, pipeline.branch, out)
-				relateNewMeetings(cmd.Context(), pipeline.cfg, pipeline.store, out)
+				embedMissingMeetingsContext(cmd.Context(), pipeline.cfg, pipeline.store, pipeline.branch, out)
+				commandRelateMeetings(cmd.Context(), pipeline.cfg, pipeline.store, out)
 			}
 
 			// Failures are reported per recording so one bad file cannot end a
@@ -455,7 +455,7 @@ type meetingPipelineOverrides struct {
 // buildMeetingPipeline assembles the client, store, analyzer, writer, and
 // indexer that both sync and watch need.
 func buildMeetingPipeline(cmd *cobra.Command, ov meetingPipelineOverrides) (*meetingPipeline, error) {
-	cfg, err := config.Load()
+	cfg, err := commandConfig(cmd.Context())
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
@@ -499,7 +499,7 @@ func buildMeetingPipeline(cmd *cobra.Command, ov meetingPipelineOverrides) (*mee
 		return nil, err
 	}
 
-	store, err := openMeetingStore(cfg)
+	store, err := commandMeetingStore(cmd.Context(), cfg)
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -566,7 +566,7 @@ func buildMeetingPipeline(cmd *cobra.Command, ov meetingPipelineOverrides) (*mee
 	// With a decision model, each meeting's topics are related to their
 	// neighbours as it is written, so the adjacency graph grows with the
 	// corpus instead of waiting for a bulk pass.
-	relater, closeVectors, err := newTopicRelater(cfg, tc, store, relaterSetup{
+	relater, closeVectors, err := commandTopicRelater(cmd.Context(), cfg, tc, store, relaterSetup{
 		log: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) },
 	})
 	if err != nil {
@@ -1699,7 +1699,7 @@ func withGraph(cmd *cobra.Command, fn func(ctx context.Context, store graph.Stor
 // file ends up in both indexes, which is what it is: prose worth searching,
 // and a record of who said what.
 func transcriptDocuments(ctx context.Context, cfg *config.Config) ([]string, error) {
-	store, _, err := openReadOnlyBranchStore(cfg)
+	store, _, err := commandStore(ctx, cfg)
 	if err != nil {
 		// No code graph yet is an ordinary state, not a problem.
 		return nil, nil

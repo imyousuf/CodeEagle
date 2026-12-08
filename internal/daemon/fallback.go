@@ -1,0 +1,85 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+)
+
+// ReadStore is a concurrency-safe, stateless adapter for long-lived MCP tools.
+// Open is called only under the canonical owner lock, and must return a handle
+// whose Close releases all database resources. A direct handle lasts one call.
+type ReadStore struct {
+	Database, ViewRoot, RepositoryID string
+	Open                             func(context.Context) (graph.Store, error)
+}
+
+func (s *ReadStore) acquire(ctx context.Context) (graph.Store, func(), error) {
+	client, lock, err := ConnectOrReadLock(ctx, s.Database)
+	if err != nil {
+		return nil, nil, err
+	}
+	if client != nil {
+		return &GraphClient{Client: client, ViewRoot: s.ViewRoot, RepositoryID: s.RepositoryID}, func() {}, nil
+	}
+	if s.Open == nil {
+		lock.Close()
+		return nil, nil, errors.New("direct store opener is missing")
+	}
+	store, err := s.Open(ctx)
+	if err != nil {
+		lock.Close()
+		return nil, nil, err
+	}
+	return store, func() { store.Close(); lock.Close() }, nil
+}
+func (s *ReadStore) GetNode(ctx context.Context, id string) (*graph.Node, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return g.GetNode(ctx, id)
+}
+func (s *ReadStore) QueryNodes(ctx context.Context, f graph.NodeFilter) ([]*graph.Node, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return g.QueryNodes(ctx, f)
+}
+func (s *ReadStore) GetEdges(ctx context.Context, id string, t graph.EdgeType) ([]*graph.Edge, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return g.GetEdges(ctx, id, t)
+}
+func (s *ReadStore) GetNeighbors(ctx context.Context, id string, t graph.EdgeType, d graph.Direction) ([]*graph.Node, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return g.GetNeighbors(ctx, id, t, d)
+}
+func (s *ReadStore) Stats(ctx context.Context) (*graph.GraphStats, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return g.Stats(ctx)
+}
+func (*ReadStore) Close() error                                  { return nil }
+func (*ReadStore) AddNode(context.Context, *graph.Node) error    { return ErrReadOnly }
+func (*ReadStore) UpdateNode(context.Context, *graph.Node) error { return ErrReadOnly }
+func (*ReadStore) DeleteNode(context.Context, string) error      { return ErrReadOnly }
+func (*ReadStore) AddEdge(context.Context, *graph.Edge) error    { return ErrReadOnly }
+func (*ReadStore) DeleteEdge(context.Context, string) error      { return ErrReadOnly }
+func (*ReadStore) DeleteByFile(context.Context, string) error    { return ErrReadOnly }
+
+var _ graph.Store = (*ReadStore)(nil)

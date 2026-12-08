@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -9,8 +10,10 @@ import (
 	"strings"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/embedding"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 )
 
@@ -22,8 +25,9 @@ type federatedIndex struct {
 	// Dir is the .CodeEagle directory it was opened from.
 	Dir string
 
-	store *embedded.BranchStore
-	vec   *vectorstore.VectorStore
+	store  *embedded.BranchStore
+	vec    *vectorstore.VectorStore
+	remote *daemon.Client
 }
 
 // Close releases both stores.
@@ -79,16 +83,39 @@ func openOneFederated(
 		return nil, fmt.Errorf("no graph database")
 	}
 
+	remote, lock, err := daemon.ConnectOrReadLock(context.Background(), dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if remote != nil {
+		reply, err := remote.Call(context.Background(), daemon.Request{Operation: "vector_meta"})
+		if err != nil {
+			return nil, err
+		}
+		var meta *vectorstore.VectorIndexMeta
+		if err := json.Unmarshal(reply.Payload, &meta); err != nil {
+			return nil, err
+		}
+		if meta == nil {
+			return nil, fmt.Errorf("no vector index")
+		}
+		if !localMeta.Comparable(meta) {
+			return nil, fmt.Errorf("embedded with %s, this index uses %s — scores are not comparable", meta.Describe(), localMeta.Describe())
+		}
+		return &federatedIndex{Name: federatedName(dir), Dir: dir, remote: remote}, nil
+	}
 	store, err := embedded.NewReadOnlyBranchStore(dbPath, "default",
 		[]string{"default", embedded.MeetingScope, embedded.RelationScope})
 	if err != nil {
+		lock.Close()
 		return nil, fmt.Errorf("open graph: %w", err)
 	}
+	store.OnClose(lock.Close)
 
 	// The same embedder as the local index: a query must be embedded with the
 	// model the vectors were built from, and comparability already guarantees
 	// that is the same model.
-	vec, err := vectorstore.New(store, embedder, "default",
+	vec, err := vectorstore.NewReadOnly(store, embedder, "default",
 		filepath.Join(dir, "vec.idx"), filepath.Join(dir, "vec.db"))
 	if err != nil {
 		store.Close()
@@ -156,7 +183,21 @@ func searchFederated(
 	ctx context.Context, out io.Writer, indices []*federatedIndex, query string, limit int,
 ) {
 	for _, idx := range indices {
-		results, err := idx.vec.Search(ctx, query, limit)
+		var results []search.Hit
+		var err error
+		if idx.remote != nil {
+			payload, _ := json.Marshal(struct {
+				Query string
+				Limit int
+			}{query, limit})
+			var reply daemon.Response
+			reply, err = idx.remote.Call(ctx, daemon.Request{Operation: "vector_search", Payload: payload})
+			if err == nil {
+				err = json.Unmarshal(reply.Payload, &results)
+			}
+		} else {
+			results, err = idx.vec.Search(ctx, query, limit)
+		}
 		if err != nil {
 			fmt.Fprintf(out, "\n── %s ──\n  search failed: %v\n", idx.Name, err)
 			continue

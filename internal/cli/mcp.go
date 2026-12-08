@@ -6,13 +6,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/imyousuf/CodeEagle/internal/agents"
 	"github.com/imyousuf/CodeEagle/internal/config"
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/mcp"
 )
 
@@ -26,11 +24,6 @@ func newMCPCmd() *cobra.Command {
 	mcpCmd.AddCommand(newMCPServeCmd())
 	return mcpCmd
 }
-
-// leaseIdle is how long the MCP tools keep the graph open after their last
-// use: long enough for one tool's burst of queries to share a handle, short
-// against an agent's pause between tool calls.
-const leaseIdle = 500 * time.Millisecond
 
 func newMCPServeCmd() *cobra.Command {
 	var (
@@ -72,10 +65,7 @@ This command is typically invoked automatically by the Claude CLI via
 				registry.Register(tool)
 			}
 			if cfg.MCP.Tools != "verbs" {
-				store := embedded.NewLeased(func() (*embedded.BranchStore, error) {
-					s, _, err := openReadOnlyBranchStore(cfg)
-					return s, err
-				}, leaseIdle)
+				store := daemonReadStore(cfg)
 				defer store.Close()
 				var repoPaths []string
 				for _, repo := range cfg.Repositories {

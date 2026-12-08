@@ -21,12 +21,12 @@ func newStatusCmd() *cobra.Command {
 		Use:   "status",
 		Short: "Show indexing status and graph stats",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -64,7 +64,7 @@ func newStatusCmd() *cobra.Command {
 			}
 
 			// Show vector search status.
-			showVectorStatus(cfg, store, currentBranch, out)
+			showVectorStatusContext(cmd.Context(), cfg, store, currentBranch, out)
 
 			// Show git branch info for configured repositories.
 			if len(cfg.Repositories) > 0 {
@@ -98,10 +98,10 @@ func newStatusCmd() *cobra.Command {
 		},
 	}
 
-	return cmd
+	return routeCommand(cmd)
 }
 
-func showVectorStatus(cfg *config.Config, store graph.Store, branch string, out io.Writer) {
+func showVectorStatusContext(ctx context.Context, cfg *config.Config, store graph.Store, branch string, out io.Writer) {
 	if cfg.ConfigDir == "" {
 		return
 	}
@@ -125,12 +125,24 @@ func showVectorStatus(cfg *config.Config, store graph.Store, branch string, out 
 	}
 
 	// Index exists — try to read metadata.
-	vs, vsErr := vectorstore.New(store, nil, branch, idxPath, dbPath)
+	var vs *vectorstore.VectorStore
+	var vsErr error
+	if o, ok := ctx.Value(daemonOwnerKey{}).(*daemonOwner); ok {
+		vs = o.vectors
+	} else {
+		vs, vsErr = vectorstore.NewReadOnly(store, nil, branch, idxPath, dbPath)
+		if vs != nil {
+			defer vs.Close()
+		}
+	}
 	if vsErr != nil {
 		fmt.Fprintf(out, "  Vector Search: index exists but cannot open (%v)\n\n", vsErr)
 		return
 	}
-	defer vs.Close()
+	if vs == nil {
+		fmt.Fprint(out, "  Vector Search: unavailable\n\n")
+		return
+	}
 
 	meta, _ := vs.LoadMetaOnly()
 
