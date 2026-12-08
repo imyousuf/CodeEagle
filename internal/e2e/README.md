@@ -1,8 +1,8 @@
 # View correctness
 
-These tests use disposable synthrepo repositories and the real SyncFiles for
-main, Go/markdown parsers, Badger BranchStore and calls linker. Other views use
-the landed committed/dirty layer builders and publish manifests. They never invoke a
+These tests use disposable synthrepo repositories and the real layer-enabled
+SyncFiles path for main, committed and dirty views, Go/markdown parsers, Badger
+BranchStore and the shared resolver. They never invoke a
 model. The fixture adds uniquely named symbols to the generated multilingual
 repository; the assertions deliberately focus on Go and markdown.
 
@@ -20,7 +20,7 @@ Enable the gates in these activities, preserving the expected results:
 | --- | --- |
 | p3-mask (enabled) | Changed functions/files in branch, attached, detached and dirty views; multi-scope filters |
 | p3-edges (enabled) | Dropped calls and preserved cross-file calls after function/file edits in all four views; explicitly pinned symbol/call after main deletes it |
-| p3-advance | Main deletes a symbol and branch keeps the symbol and its incoming call |
+| p3-advance (enabled) | Main deletes a symbol and branch keeps the symbol and its incoming call; first-seen parse failure masks main, reports an error, and recovers on retry |
 
 The later gates include their earlier identity/layer prerequisites. Each gated
 scenario was run without its skip during p0 and failed on the existing code.
@@ -28,13 +28,22 @@ Main repeat-sync, branch additions, scope precedence/fallback, edge fallback and
 prefix limits run today. Detached identity and repeated sync/cleanup were
 enabled by p1-identity.
 
-When p2-search introduces find_symbol and refs, extend the centralized
-assertView read adapter with those public tools: find_symbol must return the
-same exact function/path set, and refs for ViewKept must return only ViewCaller
-when call is true, otherwise no callers. Those APIs do not exist in p0; no
-mock command or passing placeholder stands in for them. Cross-file preservation
+The centralized read adapter also exercises the structured symbol API:
+find_symbol returns the same exact function/path set, and refs/callers for
+ViewKept return only ViewCaller when call is true, otherwise no callers.
+When main deletes the target but leaves the caller's source unchanged, refs
+retains its unresolved reference while callers has no resolved edge.
+Cross-file preservation
 assertions are retained in TestChangedViewCalls; node/file cases run all query,
 keyword, rag and CLI find assertions. Cross-file cases now also run. Production
-sync activation and migration of old full branch scopes belongs to p3-advance.
+sync uses the indexer's layer path, without fixture-only manifest publication.
+
+Additional production CLI cases cover lazy `--branch` query/find without a
+checkout, mixed git/non-git configurations (default-scope documents remain
+visible beneath every branch), shared-database legacy migration followed by
+another configuration's lazy acquisition, and rebuilds after a repository's
+documented graph-path prefix changes with configuration cardinality. Migration
+status distinguishes proven pending repository IDs from unresolved legacy path
+hints; missing provenance is never inferred from a basename alone.
 
 Run: go test -race -count=1 ./internal/e2e/... ./internal/graph/...

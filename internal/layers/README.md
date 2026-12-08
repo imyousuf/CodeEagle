@@ -42,10 +42,31 @@ snapshot can reconstruct its older index without overwriting the newer cached
 generation. `Stack` orders dirty, committed, then the named materialized main
 scope; tombstones are returned as entries, not mistaken for absent paths.
 
-These are APIs for later sync/read wiring. Masking all graph reads, read-time
-edge resolution, main-advance pinning, scope migration and lifecycle GC belong
-to their separate activities; existing e2e skips are unchanged. Callers must
-retain parse artifacts while manifests or request snapshots reference them.
+Production git sync publishes committed main through one batch of nodes, scoped
+links and blob inventory. Before main advances, layers directly above main pin
+its old blobs. Dirty layers above a committed parent inherit that parent's pins;
+their ParentScope changes atomically with checkout changes. Oversized main
+batches publish journaled chunks and expose a persisted publishing marker until
+recovery completes. Non-git directories retain their default-scope sync path.
+
+Shared branch scopes contain repository partitions, with identity on each file
+and per-repository base/head/lifecycle metadata. ReplaceRepository changes only
+that partition. Inventories record the configured graph-path prefix; changing
+configuration cardinality rebuilds stale prefixes instead of silently changing
+the documented node-ID convention. Legacy single-repository manifests still read.
+
+Legacy physical scopes retire in the manifest/ledger transaction. Oversized
+retirement leaves physical rows behind a permanent logical deletion marker;
+background cleanup deletes bounded batches and resumes its cursor after restart.
+Unknown repository ownership remains an explicit pending path hint. Lazy reads
+rebuild missing partitions before their request snapshot.
+
+Background maintenance expires inactive partitions after 14 days, retaining
+parents of live dirty layers. Bounded cache GC marks main inventories and live
+manifests, checks roots again per deletion transaction, and never runs during
+code preparation. Snapshot-bound parse-cache reads retain old artifacts after
+current-state GC. Layered search suppresses masked main vectors and checks the
+persisted embedding text hash; keyword and graph serve layer nodes meanwhile.
 
 Run `go test -race -count=1 -v ./internal/layers/...` for cache-hit parser-call
 assertions and timings of 140/1800-path diff, publication and index builds.

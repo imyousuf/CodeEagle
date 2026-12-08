@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
 type snapshotKey struct{}
 type snapshotTxn struct {
-	db  *badger.DB
-	txn *badger.Txn
+	db         *badger.DB
+	txn        *badger.Txn
+	nodes      map[*maskedView][]*graph.Node
+	pointNodes map[*maskedView]map[string]*graph.Node
 }
 
 func (s *BranchStore) snapshotContext(ctx context.Context) (context.Context, func()) {
@@ -19,7 +23,11 @@ func (s *BranchStore) snapshotContext(ctx context.Context) (context.Context, fun
 		return ctx, func() {}
 	}
 	txn := s.db.NewTransaction(false)
-	return context.WithValue(ctx, snapshotKey{}, snapshotTxn{s.db, txn}), txn.Discard
+	return s.withSnapshot(ctx, txn), txn.Discard
+}
+
+func (s *BranchStore) withSnapshot(ctx context.Context, txn *badger.Txn) context.Context {
+	return parsecache.WithReadTransaction(context.WithValue(ctx, snapshotKey{}, snapshotTxn{db: s.db, txn: txn, nodes: map[*maskedView][]*graph.Node{}, pointNodes: map[*maskedView]map[string]*graph.Node{}}), s.db, txn)
 }
 
 // Snapshot shares one read transaction across all reads of this database in
@@ -28,7 +36,7 @@ func (s *BranchStore) Snapshot(ctx context.Context, fn func(context.Context) err
 	if held, ok := ctx.Value(snapshotKey{}).(snapshotTxn); ok && held.db == s.db {
 		return fn(ctx)
 	}
-	return s.db.View(func(txn *badger.Txn) error { return fn(context.WithValue(ctx, snapshotKey{}, snapshotTxn{s.db, txn})) })
+	return s.db.View(func(txn *badger.Txn) error { return fn(s.withSnapshot(ctx, txn)) })
 }
 func (s *BranchStore) read(ctx context.Context, fn func(*badger.Txn) error) error {
 	if held, ok := ctx.Value(snapshotKey{}).(snapshotTxn); ok && held.db == s.db {

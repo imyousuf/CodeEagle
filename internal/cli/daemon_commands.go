@@ -79,6 +79,9 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if err := validateLayerBranch(selectedLayerBranch(c.Context())); err != nil {
+			return err
+		}
 		connect := daemon.ConnectOrReadLock
 		fresh, _ := c.Flags().GetBool("fresh")
 		if path[0] == "sync" || fresh {
@@ -87,6 +90,27 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 		client, lock, err := connect(c.Context(), cfg.ResolveDBPath(dbPath))
 		if err != nil {
 			return err
+		}
+		lazy := false
+		if lock != nil && path[0] != "sync" && (layerSyncEnabled(repoPaths(cfg)) || mixedLayerRoots(repoPaths(cfg))) {
+			s, _, openErr := openRawReadStore(cfg)
+			if openErr != nil {
+				lock.Close()
+				return openErr
+			}
+			lazy, err = needsLayerRead(c.Context(), s, cfg)
+			s.Close()
+			if err != nil {
+				lock.Close()
+				return err
+			}
+			if lazy && !fresh {
+				lock.Close()
+				client, lock, err = daemon.ConnectOrLock(c.Context(), cfg.ResolveDBPath(dbPath))
+				if err != nil {
+					return err
+				}
+			}
 		}
 		if lock != nil {
 			defer lock.Close()
@@ -103,13 +127,20 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 			prior := c.Context()
 			c.SetContext(context.WithValue(context.WithValue(prior, commandConfigKey{}, &copy), directLeaseKey{}, true))
 			defer c.SetContext(prior)
-			if fresh && path[0] != "sync" {
+			if (fresh || lazy) && path[0] != "sync" {
 				log := func(string, ...any) {}
-				if err := RunSync(c.Context(), &copy, repoPaths(&copy), false, false, log, log); err != nil {
+				capture := &backgroundCapture{}
+				if err := RunSync(context.WithValue(c.Context(), captureKey{}, capture), &copy, repoPaths(&copy), false, false, log, log); err != nil {
 					return err
 				}
 			}
-			return run(c, args)
+			if err := run(c, args); err != nil {
+				return err
+			}
+			if path[0] == "status" {
+				return printLayerMigrationStatus(c.Context(), &copy, c.OutOrStdout())
+			}
+			return nil
 		}
 		request := commandRequest{Path: path, Args: args, Flags: map[string]string{}}
 		c.Flags().Visit(func(f *pflag.Flag) { request.Flags[f.Name] = f.Value.String() })
@@ -121,7 +152,11 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 		if roots := repoPaths(cfg); len(roots) > 0 {
 			view = roots[0]
 		}
-		reply, callErr := client.Call(c.Context(), daemon.Request{Operation: "command", ViewRoot: view, Payload: payload, Fresh: fresh})
+		selection := selectedLayerBranch(c.Context())
+		reply, callErr := client.Call(c.Context(), daemon.Request{Operation: "command", ViewRoot: view, Payload: payload, Fresh: fresh, Branch: selection})
+		if selection != "" && reply.Branch != selection && callErr == nil {
+			return fmt.Errorf("daemon does not support the requested branch view")
+		}
 		var out commandOutput
 		if len(reply.Payload) > 0 {
 			if err := json.Unmarshal(reply.Payload, &out); err != nil {
@@ -180,7 +215,7 @@ func serveCommand(ctx context.Context, cfg *config.Config, r daemon.Request) (js
 		cmd = next
 	}
 	for key, value := range request.Flags {
-		if key == "config" || key == "project-name" || key == "db-path" || key == "verbose" {
+		if key == "config" || key == "project-name" || key == "db-path" || key == "verbose" || key == "branch" {
 			continue
 		}
 		if err := cmd.Flags().Set(key, value); err != nil {
@@ -203,6 +238,9 @@ func serveCommand(ctx context.Context, cfg *config.Config, r daemon.Request) (js
 		return nil, fmt.Errorf("command requires a subcommand: %s", strings.Join(request.Path, " "))
 	}
 	err := cmd.RunE(cmd, request.Args)
+	if err == nil && request.Path[0] == "status" {
+		err = printLayerMigrationStatus(ctx, cfg, &out)
+	}
 	payload, encodeErr := json.Marshal(commandOutput{Out: out.String(), Err: stderr.String()})
 	if err == nil {
 		err = encodeErr

@@ -32,6 +32,7 @@ type daemonOwner struct {
 	server        *daemon.Server
 	scheduler     *daemon.Scheduler
 	write         sync.Mutex
+	maintenance   layerMaintenance
 	close         sync.Once
 	// Set before Serve: RunSync and request-level command adapters are wired
 	// here, while the transport and graph client remain independent of Cobra.
@@ -142,6 +143,7 @@ func (o *daemonOwner) viewConfig(r daemon.Request) (*config.Config, error) {
 }
 
 func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (daemon.Response, error) {
+	ctx = context.WithValue(ctx, layerBranchKey{}, r.Branch)
 	result := daemon.Response{Version: daemon.Version}
 	if r.Operation == "ping" {
 		return result, nil
@@ -150,12 +152,15 @@ func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (da
 	if err != nil {
 		return result, err
 	}
-	branch, reads, err := gitutil.ResolveReadBranches(repoPaths(cfg))
+	branch, _, err := layerReadScopes(ctx, repoPaths(cfg))
 	if err != nil {
 		return result, err
 	}
 	result.View = branch
-	store := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
+	store, _, err := layerReadView(ctx, o.graph, repoPaths(cfg))
+	if err != nil {
+		return result, err
+	}
 	ctx = context.WithValue(ctx, daemonOwnerKey{}, o)
 	switch r.Operation {
 	case "summarize":
@@ -309,7 +314,7 @@ func ownerSyncStore(ctx context.Context, cfg *config.Config, paths []string) (*e
 	if owner == nil {
 		return nil, "", errors.New("sync context has no database owner")
 	}
-	branch, reads, err := gitutil.ResolveReadBranches(paths)
+	branch, _, err := layerReadScopes(ctx, paths)
 	if err != nil {
 		return nil, "", err
 	}
@@ -320,5 +325,6 @@ func ownerSyncStore(ctx context.Context, cfg *config.Config, paths []string) (*e
 	if database != owner.lock.Path {
 		return nil, "", errors.New("sync database differs from owner")
 	}
-	return owner.graph.View(branch, reads), branch, nil
+	view, _, err := layerReadView(ctx, owner.graph, paths)
+	return view, branch, err
 }

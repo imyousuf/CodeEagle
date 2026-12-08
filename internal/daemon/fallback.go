@@ -13,8 +13,13 @@ import (
 // whose Close releases all database resources. A direct handle lasts one call.
 type ReadStore struct {
 	Database, ViewRoot, RepositoryID string
-	Open                             func(context.Context) (graph.Store, error)
-	SymbolFallback                   func(context.Context, graph.Store, kitsearch.SymbolRequest) (*kitsearch.SymbolResult, error)
+	Branch                           string
+	// NeedsPrepare runs under a shared lease. Prepare runs only after that
+	// reader closes and an exclusive lease has been acquired.
+	NeedsPrepare   func(context.Context, graph.Store) (bool, error)
+	Prepare        func(context.Context) error
+	Open           func(context.Context) (graph.Store, error)
+	SymbolFallback func(context.Context, graph.Store, kitsearch.SymbolRequest) (*kitsearch.SymbolResult, error)
 }
 
 func (s *ReadStore) KeywordCandidates(ctx context.Context, terms []string) (*kitsearch.Candidates, error) {
@@ -27,12 +32,15 @@ func (s *ReadStore) KeywordCandidates(ctx context.Context, terms []string) (*kit
 }
 
 func (s *ReadStore) acquire(ctx context.Context) (graph.Store, func(), error) {
+	return s.acquirePrepared(ctx, 0)
+}
+func (s *ReadStore) acquirePrepared(ctx context.Context, attempts int) (graph.Store, func(), error) {
 	client, lock, err := ConnectOrReadLock(ctx, s.Database)
 	if err != nil {
 		return nil, nil, err
 	}
 	if client != nil {
-		return &GraphClient{Client: client, ViewRoot: s.ViewRoot, RepositoryID: s.RepositoryID}, func() {}, nil
+		return &GraphClient{Client: client, ViewRoot: s.ViewRoot, RepositoryID: s.RepositoryID, Branch: s.Branch}, func() {}, nil
 	}
 	if s.Open == nil {
 		lock.Close()
@@ -42,6 +50,44 @@ func (s *ReadStore) acquire(ctx context.Context) (graph.Store, func(), error) {
 	if err != nil {
 		lock.Close()
 		return nil, nil, err
+	}
+	if s.NeedsPrepare != nil {
+		needed, err := s.NeedsPrepare(ctx, store)
+		if err != nil || needed {
+			store.Close()
+			lock.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+			if attempts >= 3 {
+				return nil, nil, errors.New("view changed repeatedly during lazy acquisition; retry the query")
+			}
+			client, lease, err := ConnectOrLock(ctx, s.Database)
+			if err != nil {
+				return nil, nil, err
+			}
+			if client != nil {
+				return &GraphClient{Client: client, ViewRoot: s.ViewRoot, RepositoryID: s.RepositoryID, Branch: s.Branch}, func() {}, nil
+			}
+			// Recheck discovery while holding the lease; no shared handle from
+			// this call remains open during preparation.
+			if c, e := Discover(s.Database); e == nil {
+				if _, e = c.Call(ctx, Request{Operation: "ping"}); e == nil {
+					lease.Close()
+					return &GraphClient{Client: c, ViewRoot: s.ViewRoot, RepositoryID: s.RepositoryID, Branch: s.Branch}, func() {}, nil
+				}
+			}
+			if s.Prepare == nil {
+				lease.Close()
+				return nil, nil, errors.New("direct store preparation is missing")
+			}
+			err = s.Prepare(ctx)
+			lease.Close()
+			if err != nil {
+				return nil, nil, err
+			}
+			return s.acquirePrepared(ctx, attempts+1)
+		}
 	}
 	return store, func() { store.Close(); lock.Close() }, nil
 }

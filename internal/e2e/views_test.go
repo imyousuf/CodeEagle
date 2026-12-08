@@ -19,8 +19,6 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
-	"github.com/imyousuf/CodeEagle/internal/layers"
-	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/parser/golang"
 	"github.com/imyousuf/CodeEagle/internal/parser/markdown"
@@ -81,7 +79,7 @@ func git(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func (f *fixture) sync(t *testing.T, dir string) {
+func (f *fixture) sync(t *testing.T, dir string, allowErrors ...bool) indexer.IndexStats {
 	t.Helper()
 	branch, reads := gitutil.BuildReadBranches([]string{dir})
 	s, err := embedded.NewBranchStore(f.db, branch, reads)
@@ -92,71 +90,19 @@ func (f *fixture) sync(t *testing.T, dir string) {
 	registry := parser.NewRegistry()
 	registry.Register(golang.NewParser())
 	registry.Register(markdown.NewParser())
-	id, err := gitutil.ResolveIdentity(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id.CommittedScope() != "main" {
-		ctx := context.Background()
-		backend := s.LayerStorage()
-		manifests := layers.NewStore(backend)
-		builder := layers.Builder{Cache: backend.Cache(), RepositoryID: id.RepositoryID, Select: func(path string) (parser.Parser, string, string) {
-			p, ok := registry.ParserForFile(path)
-			if !ok {
-				return nil, "", ""
-			}
-			return p, string(p.Language()) + "/v1", "e2e"
-		}}
-		head := git(t, dir, "rev-parse", "HEAD")
-		committed, err := builder.Committed(ctx, dir, id.CommittedScope(), f.repo.MainCommit, head)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dirty, err := builder.Dirty(ctx, dir, id.DirtyScope(), head)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, m := range []layers.Manifest{committed, dirty} {
-			meta, err := manifests.Metadata(ctx, m.Scope)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := manifests.Replace(ctx, m, meta.Generation); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return
-	}
 	nonGit := map[string]bool{}
 	if !indexer.IsGitRepo(dir) {
 		nonGit[dir] = true
 	}
-	idx := indexer.NewIndexer(indexer.IndexerConfig{GraphStore: s, ParserRegistry: registry, RepoRoots: []string{dir}, NonGitRoots: nonGit, Logger: func(string, ...any) {}})
+	idx := indexer.NewIndexer(indexer.IndexerConfig{GraphStore: s, LayerStore: s, ParserRegistry: registry, RepoRoots: []string{dir}, NonGitRoots: nonGit, Logger: func(string, ...any) {}})
 	ctx := context.Background()
 	if err := indexer.SyncFiles(ctx, idx, []string{dir}, f.state, false, branch); err != nil {
 		t.Fatal(err)
 	}
-	if stats := idx.Stats(); len(stats.Errors) > 0 {
+	if stats := idx.Stats(); len(stats.Errors) > 0 && (len(allowErrors) == 0 || !allowErrors[0]) {
 		t.Fatalf("parse errors: %v", stats.Errors)
 	}
-	l := linker.NewLinker(s, nil, nil, false)
-	phases, unknown := l.PhasesByName("calls")
-	if len(unknown) > 0 {
-		t.Fatal(unknown)
-	}
-	if _, err := l.RunPhases(ctx, phases); err != nil {
-		t.Fatal(err)
-	}
-	state, err := indexer.LoadSyncState(filepath.Join(f.state, "sync.state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := indexer.CleanupStaleBranches(ctx, s, dir, state, func(string, ...any) {}); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Save(filepath.Join(f.state, "sync.state")); err != nil {
-		t.Fatal(err)
-	}
+	return idx.Stats()
 }
 
 type noVectors struct{}
@@ -174,6 +120,13 @@ func (f *fixture) assertViewReads(t *testing.T, dir string, want []string, call,
 	wantDoc := "ViewManual.md"
 	if len(document) > 0 {
 		wantDoc = document[0]
+	}
+	// A checkout may need to acquire its dirty layer for a new parent. Let
+	// the public command do that before holding this fixture's read handle.
+	out := f.command(t, dir, "find", "ViewManual")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], " doc "+wantDoc) {
+		t.Errorf("find output: %q", out)
 	}
 	branch, reads := gitutil.BuildReadBranches([]string{dir})
 	id, err := gitutil.ResolveIdentity(dir)
@@ -207,6 +160,23 @@ func (f *fixture) assertViewReads(t *testing.T, dir string, want []string, call,
 		t.Fatal(err)
 	}
 	check("query", ns)
+	// Exercise the structured symbol API for both live and removed names.
+	names := map[string]bool{"ViewCaller": true, "ViewKept": true, "ViewRemoved": true, "ViewDeleted": true, "ViewRenamed": true, "ViewAdded": true, "ViewBranchOnly": true}
+	for _, expected := range want {
+		name, _, _ := strings.Cut(expected, "@")
+		names[name] = true
+	}
+	var symbols []*graph.Node
+	for name := range names {
+		found, err := search.Symbols(ctx, s, search.SymbolRequest{Method: "find_symbol", Name: name, Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, hit := range found.Results {
+			symbols = append(symbols, &graph.Node{Type: hit.Type, Name: hit.Name, FilePath: hit.FilePath})
+		}
+	}
+	check("find_symbol", symbols)
 	kw := search.KeywordSearch(ctx, s, "View")
 	var kn []*graph.Node
 	for _, h := range kw.Hits {
@@ -222,8 +192,7 @@ func (f *fixture) assertViewReads(t *testing.T, dir string, want []string, call,
 		rn = append(rn, h.Node)
 	}
 	check("rag", rn)
-	// find currently searches documents, not symbols. Exercise its document
-	// retrieval path separately; find_symbol and refs are added by p2-search.
+	// Exercise find's document retrieval path separately from symbols.
 	docs, err := search.Hybrid(ctx, s, noVectors{}, "ViewManual", search.HybridOptions{Limit: 20, Types: map[graph.NodeType]bool{graph.NodeDocument: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -234,13 +203,6 @@ func (f *fixture) assertViewReads(t *testing.T, dir string, want []string, call,
 	}
 	if len(docPaths) != 1 || !docPaths[wantDoc] {
 		t.Errorf("find document retrieval: %v", docPaths)
-	}
-	// Run the public find command as well, including document folding and
-	// scope selection. The read-only handle may coexist with its reader.
-	out := f.command(t, dir, "find", "ViewManual")
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 1 || !strings.Contains(lines[0], " doc "+wantDoc) {
-		t.Errorf("find output: %q", out)
 	}
 	if !checkCalls {
 		return
@@ -254,6 +216,34 @@ func (f *fixture) assertViewReads(t *testing.T, dir string, want []string, call,
 	if caller == nil {
 		t.Error("missing caller")
 		return
+	}
+	for _, method := range []string{"refs", "callers"} {
+		wantReference := call
+		if method == "refs" {
+			kept := false
+			for _, name := range want {
+				kept = kept || strings.HasPrefix(name, "ViewKept@")
+			}
+			// Deleting kept.go leaves the call's text in view.go. refs must
+			// retain that unresolved evidence; callers must have no edge.
+			wantReference = call || !kept
+		}
+		result, err := search.Symbols(ctx, s, search.SymbolRequest{Method: method, Name: "ViewKept", Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := map[string]bool{}
+		for _, hit := range result.Results {
+			if hit.Type == graph.NodeFunction && strings.HasPrefix(hit.Name, "View") {
+				found[hit.ID] = true
+				if !call && hit.Resolved {
+					t.Errorf("%s resolved a call to a missing target", method)
+				}
+			}
+		}
+		if (wantReference && (len(found) != 1 || !found[caller.ID])) || (!wantReference && len(found) != 0) {
+			t.Errorf("%s: unexpected callers %v (call=%t)", method, found, call)
+		}
 	}
 	es, err := s.GetEdges(ctx, caller.ID, graph.EdgeCalls)
 	if err != nil {
@@ -300,10 +290,17 @@ func TestCLIProcess(t *testing.T) {
 }
 
 func (f *fixture) command(t *testing.T, dir string, args ...string) string {
+	return f.commandRoots(t, dir, []string{dir}, args...)
+}
+func (f *fixture) commandRoots(t *testing.T, dir string, roots []string, args ...string) string {
 	t.Helper()
 	configDir := t.TempDir()
+	repositories := []map[string]string{}
+	for _, root := range roots {
+		repositories = append(repositories, map[string]string{"path": root})
+	}
 	data, err := json.Marshal(map[string]any{
-		"repositories": []map[string]string{{"path": dir}},
+		"repositories": repositories,
 		"graph":        map[string]string{"db_path": f.db},
 	})
 	if err != nil {
@@ -332,12 +329,162 @@ func (f *fixture) command(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
+func TestMixedRepositoryViews(t *testing.T) {
+	f := newFixture(t)
+	docs := t.TempDir()
+	write(t, docs, "SharedMixedManual.md", "# SharedMixedManual\n\nShared documentation.\n")
+	roots := []string{f.repo.Dir, docs}
+	f.commandRoots(t, f.repo.Dir, roots, "sync")
+	git(t, f.repo.Dir, "checkout", "-qb", "feature")
+	write(t, f.repo.Dir, "mixed.go", "package view\nfunc ViewMixedBranch(){}\n")
+	git(t, f.repo.Dir, "add", "-A")
+	git(t, f.repo.Dir, "commit", "-qm", "mixed branch")
+	f.commandRoots(t, f.repo.Dir, roots, "sync")
+	for _, name := range []string{"ViewMixedBranch", "ViewKept", "SharedMixedManual"} {
+		out := f.commandRoots(t, f.repo.Dir, roots, "query", "--name", name)
+		if !strings.Contains(out, name) {
+			t.Fatalf("missing %s: %s", name, out)
+		}
+		if name == "ViewMixedBranch" && !strings.Contains(out, filepath.Base(f.repo.Dir)+"/mixed.go") {
+			t.Fatalf("mixed config changed documented prefix: %s", out)
+		}
+	}
+	write(t, docs, "SharedMixedManual.md", "# UpdatedMixedManual\n\nUpdated shared documentation.\n")
+	f.commandRoots(t, f.repo.Dir, roots, "sync")
+	for _, branch := range []string{"main", "feature"} {
+		out := f.commandRoots(t, f.repo.Dir, roots, "--branch", branch, "query", "--name", "UpdatedMixedManual")
+		if !strings.Contains(out, "UpdatedMixedManual") {
+			t.Fatalf("%s missed shared edit: %s", branch, out)
+		}
+	}
+}
+
+func TestSharedDatabaseMigratesMissingRepositoryOnRead(t *testing.T) {
+	a, b := newFixture(t), newFixture(t)
+	b.db = a.db
+	// Establish proven main inventories, while the feature scope still has
+	// the old materialized representation from both configurations.
+	a.sync(t, a.repo.Dir)
+	b.sync(t, b.repo.Dir)
+	for _, entry := range []struct {
+		f    *fixture
+		name string
+	}{{a, "LegacyOnlyA"}, {b, "LegacyOnlyB"}} {
+		git(t, entry.f.repo.Dir, "checkout", "-qb", "feature")
+		write(t, entry.f.repo.Dir, entry.name+".go", "package view\nfunc "+entry.name+"(){}\n")
+		git(t, entry.f.repo.Dir, "add", "-A")
+		git(t, entry.f.repo.Dir, "commit", "-qm", "legacy branch")
+	}
+	s, err := embedded.NewBranchStore(a.db, "feature", []string{"feature", "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"LegacyOnlyA", "LegacyOnlyB"} {
+		if err := s.AddNode(context.Background(), &graph.Node{ID: name, Name: name, Type: graph.NodeFunction, FilePath: name + ".go"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	a.command(t, a.repo.Dir, "sync")
+	pending := a.command(t, a.repo.Dir, "status")
+	if !strings.Contains(pending, "LegacyOnlyB.go") {
+		t.Fatalf("missing pending B hint: %s", pending)
+	}
+	out := b.command(t, b.repo.Dir, "query", "--name", "LegacyOnlyB")
+	if !strings.Contains(out, "LegacyOnlyB") {
+		t.Fatalf("B read main fallback: %s", out)
+	}
+	pending = b.command(t, b.repo.Dir, "status")
+	if strings.Contains(pending, "unresolved legacy path LegacyOnlyB.go") {
+		t.Fatalf("B hint not resolved: %s", pending)
+	}
+}
+
+func TestRepositoryPrefixChangeRebuildsView(t *testing.T) {
+	a, b := newFixture(t), newFixture(t)
+	b.db = a.db
+	newRoot := filepath.Join(b.repo.Root, "other")
+	if err := os.Rename(b.repo.Dir, newRoot); err != nil {
+		t.Fatal(err)
+	}
+	b.repo.Dir = newRoot
+	a.commandRoots(t, a.repo.Dir, []string{a.repo.Dir, b.repo.Dir}, "sync")
+	out := a.command(t, a.repo.Dir, "query", "--name", "ViewKept")
+	if !strings.Contains(out, "ViewKept") {
+		t.Fatalf("missing rebuilt symbol: %s", out)
+	}
+	status := a.command(t, a.repo.Dir, "status")
+	if !strings.Contains(status, "rebuilt for graph-path prefix") {
+		t.Fatalf("prefix change not reported: %s", status)
+	}
+}
+
 func TestMainSyncView(t *testing.T) {
 	f := newFixture(t)
 	f.sync(t, f.repo.Dir)
 	f.assertView(t, f.repo.Dir, baseline, true)
 	f.sync(t, f.repo.Dir)
 	f.assertView(t, f.repo.Dir, baseline, true)
+}
+
+func TestFirstSeenParseFailureMasksMainAndRetries(t *testing.T) {
+	f := newFixture(t)
+	f.sync(t, f.repo.Dir)
+	git(t, f.repo.Dir, "branch", "feature")
+	dir, err := f.repo.Worktree(context.Background(), "invalid", "feature", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "view.go", "package view\nfunc (")
+	stats := f.sync(t, dir, true)
+	if len(stats.Errors) != 1 {
+		t.Fatalf("file errors: %v", stats.Errors)
+	}
+	want := []string{"ViewDeleted@deleted.go", "ViewKept@kept.go", "ViewRenamed@rename.go"}
+	f.assertViewReads(t, dir, want, false, false)
+	f.assertView(t, f.repo.Dir, baseline, true)
+	write(t, dir, "view.go", "package view\nfunc ViewCaller() int {return ViewKept()}\nfunc ViewRemoved(){}\n")
+	f.sync(t, dir)
+	f.assertView(t, dir, baseline, true)
+}
+
+func TestBranchQueryBuildsLayerWithoutCheckout(t *testing.T) {
+	f := newFixture(t)
+	f.sync(t, f.repo.Dir)
+	git(t, f.repo.Dir, "checkout", "-qb", "feature")
+	write(t, f.repo.Dir, "branch_added.go", "package view\nfunc ViewBranchOnly(){}\n")
+	git(t, f.repo.Dir, "add", "-A")
+	git(t, f.repo.Dir, "commit", "-qm", "branch addition")
+	git(t, f.repo.Dir, "checkout", "-q", "main")
+	out := f.command(t, f.repo.Dir, "--branch", "feature", "query", "--name", "ViewBranchOnly")
+	if !strings.Contains(out, "ViewBranchOnly") {
+		t.Fatalf("lazy branch query: %s", out)
+	}
+	if head := git(t, f.repo.Dir, "branch", "--show-current"); head != "main" {
+		t.Fatalf("query switched checkout: %s", head)
+	}
+	f.assertView(t, f.repo.Dir, baseline, true)
+}
+
+func TestBranchFindBuildsLayerWithoutCheckout(t *testing.T) {
+	f := newFixture(t)
+	f.sync(t, f.repo.Dir)
+	git(t, f.repo.Dir, "checkout", "-qb", "feature")
+	write(t, f.repo.Dir, "BranchOnlyManual.md", "# BranchOnlyManual\n\nA branch-only manual about branchonlyquartz.\n")
+	git(t, f.repo.Dir, "add", "-A")
+	git(t, f.repo.Dir, "commit", "-qm", "branch manual")
+	git(t, f.repo.Dir, "checkout", "-q", "main")
+	out := f.command(t, f.repo.Dir, "--branch", "feature", "find", "BranchOnlyManual")
+	if !strings.Contains(out, "BranchOnlyManual.md") {
+		t.Fatalf("lazy branch find: %s", out)
+	}
+	if head := git(t, f.repo.Dir, "branch", "--show-current"); head != "main" {
+		t.Fatalf("find switched checkout: %s", head)
+	}
+	main := f.command(t, f.repo.Dir, "find", "BranchOnlyManual")
+	if strings.Contains(main, "BranchOnlyManual.md") {
+		t.Fatalf("branch manual leaked into main: %s", main)
+	}
 }
 
 func TestBranchAdditionLeavesMainUnchanged(t *testing.T) {
@@ -454,7 +601,6 @@ func TestDetachedIdentitySurvivesRepeatedSync(t *testing.T) {
 }
 
 func TestMainDeletionPreservesBranchSymbolAndCall(t *testing.T) {
-	t.Skip("enabled by p3-advance")
 	f := newFixture(t)
 	f.sync(t, f.repo.Dir)
 	git(t, f.repo.Dir, "branch", "feature")

@@ -213,14 +213,18 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		if err != nil {
 			return nil, fmt.Errorf("marshal node %s: %w", n.ID, err)
 		}
-		old, err := getNodeInTxn(txn, b, n.ID)
-		if err == nil {
-			nodeIndexes(old, del)
-			if err := removeFileEntries(txn, b, old.FilePath, old.ID, del); err != nil {
+		// File-owned nodes were decoded and all their indexes removed above.
+		// Only shared nodes need another lookup and per-node index cleanup.
+		if !deleted[string(nodeKey(b, n.ID))] {
+			old, err := getNodeInTxn(txn, b, n.ID)
+			if err == nil {
+				nodeIndexes(old, del)
+				if err := removeFileEntries(txn, b, old.FilePath, old.ID, del); err != nil {
+					return nil, err
+				}
+			} else if !errors.Is(err, badger.ErrKeyNotFound) {
 				return nil, err
 			}
-		} else if !errors.Is(err, badger.ErrKeyNotFound) {
-			return nil, err
 		}
 		// Deletions must precede additions even if duplicate IDs occur in parse
 		// output; consolidate them below before applying the plan.
@@ -245,11 +249,13 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		if err != nil {
 			return nil, fmt.Errorf("marshal edge %s: %w", e.ID, err)
 		}
-		old, err := getEdgeInTxn(txn, b, e.ID)
-		if err == nil {
-			edgeIndexes(old, del)
-		} else if !errors.Is(err, badger.ErrKeyNotFound) {
-			return nil, err
+		if !edgeIDs[e.ID] {
+			old, err := getEdgeInTxn(txn, b, e.ID)
+			if err == nil {
+				edgeIndexes(old, del)
+			} else if !errors.Is(err, badger.ErrKeyNotFound) {
+				return nil, err
+			}
 		}
 		set(edgeKey(b, e.ID), data)
 		edgeIndexes(e, func(k []byte) { set(k, nil) })

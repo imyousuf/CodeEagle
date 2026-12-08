@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	kitsearch "github.com/imyousuf/CodeEagle/pkg/kit/search"
@@ -63,6 +64,7 @@ func (g *GraphClient) KeywordCandidates(ctx context.Context, terms []string) (*k
 type GraphClient struct {
 	Client                 *Client
 	ViewRoot, RepositoryID string
+	Branch                 string
 }
 
 func (g *GraphClient) call(ctx context.Context, r GraphRequest, out any) error {
@@ -70,9 +72,12 @@ func (g *GraphClient) call(ctx context.Context, r GraphRequest, out any) error {
 	if err != nil {
 		return err
 	}
-	response, err := g.Client.Call(ctx, Request{Operation: "graph", ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload})
+	response, err := g.Client.Call(ctx, Request{Operation: "graph", ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload, Branch: g.Branch})
 	if err != nil {
 		return err
+	}
+	if g.Branch != "" && response.Branch != g.Branch {
+		return fmt.Errorf("daemon does not support the requested branch view")
 	}
 	return json.Unmarshal(response.Payload, out)
 }
@@ -128,11 +133,14 @@ func (g *GraphClient) SymbolSearch(ctx context.Context, r kitsearch.SymbolReques
 	if err != nil {
 		return nil, err
 	}
-	response, err := g.Client.Call(ctx, Request{Operation: r.Method, ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload})
+	response, err := g.Client.Call(ctx, Request{Operation: r.Method, ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload, Branch: g.Branch})
 	if err != nil {
 		return nil, err
 	}
 	var out kitsearch.SymbolResult
+	if g.Branch != "" && response.Branch != g.Branch {
+		return nil, fmt.Errorf("daemon does not support the requested branch view")
+	}
 	if err = json.Unmarshal(response.Payload, &out); err != nil {
 		return nil, err
 	}

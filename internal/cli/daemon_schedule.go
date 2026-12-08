@@ -9,8 +9,6 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
-	"github.com/imyousuf/CodeEagle/internal/gitutil"
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
@@ -25,6 +23,11 @@ type backgroundWork = daemon.BackgroundWork
 
 func (o *daemonOwner) startScheduler(ctx context.Context) error {
 	scheduler, err := daemon.NewScheduler(ctx, o.graph, func(ctx context.Context, r daemon.Request) (daemon.JobResult, error) {
+		if r.Operation == "retirement" {
+			payload, e := json.Marshal(backgroundWork{Scope: "@retirement", RetirementOnly: true})
+			return daemon.JobResult{Background: payload}, e
+		}
+		ctx = context.WithValue(ctx, layerBranchKey{}, r.Branch)
 		cfg, err := o.viewConfig(r)
 		if err != nil {
 			return daemon.JobResult{}, err
@@ -63,10 +66,20 @@ func (o *daemonOwner) startScheduler(ctx context.Context) error {
 		return err
 	}
 	o.scheduler = scheduler
+	if pending, err := o.graph.HasPendingRetirements(ctx); err != nil {
+		return err
+	} else if pending {
+		_, err = scheduler.Submit(ctx, o.lock.Path+"#retirement", daemon.Request{Operation: "retirement"})
+		return err
+	}
 	return nil
 }
 
 func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Response, error) {
+	ctx = context.WithValue(ctx, layerBranchKey{}, r.Branch)
+	if err := validateLayerBranch(r.Branch); err != nil {
+		return daemon.Response{}, err
+	}
 	if r.Operation == "ping" {
 		return o.handleOperation(ctx, r)
 	}
@@ -90,6 +103,9 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		view = canonical
 	}
 	r.ViewRoot = root
+	if r.Branch != "" {
+		view += "#branch=" + r.Branch
+	}
 	write := r.Operation == "index" || r.Operation == "meetings"
 	if r.Operation == "meetings" {
 		view += "#meetings"
@@ -123,7 +139,14 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		// dirty, untracked and deleted paths. A separate status probe would
 		// duplicate that work and race the one whose paths are actually used.
 	}
-	if write || r.Fresh {
+	lazy := false
+	if !write && r.Operation != "wait" && r.Operation != "summarize" {
+		lazy, err = needsLayerRead(ctx, o.graph, cfg)
+		if err != nil {
+			return daemon.Response{}, err
+		}
+	}
+	if write || r.Fresh || lazy {
 		job := r
 		job.Fresh = false
 		if !write {
@@ -146,11 +169,14 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			return daemon.Response{}, err
 		}
 	}
-	branch, reads, err := gitutil.ResolveReadBranches(repoPaths(cfg))
+	branch, reads, err := layerReadScopes(ctx, repoPaths(cfg))
 	if err != nil {
 		return daemon.Response{}, err
 	}
-	s := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
+	s, _, err := layerReadView(ctx, o.graph, repoPaths(cfg))
+	if err != nil {
+		return daemon.Response{}, err
+	}
 	var response daemon.Response
 	summaryHits := map[string]uint64{}
 	summaryMethod := r.Operation
@@ -178,6 +204,16 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			}
 		}
 		response.View = view
+		response.Branch = r.Branch
+		for _, scope := range s.ReadBranches() {
+			p, err := o.graph.View(scope, []string{scope}).Publishing(snapshot)
+			if err != nil {
+				return err
+			}
+			if p != nil {
+				response.Publishing = true
+			}
+		}
 		response.Revision = revision
 		response.Generation, e = s.Generation(snapshot)
 		if e != nil {
@@ -260,7 +296,36 @@ func captureBackground(ctx context.Context, cfg *config.Config, store graph.Stor
 	if len(cfg.Repositories) > 0 {
 		root = cfg.Repositories[0].Path
 	}
-	capture.result.Background, _ = json.Marshal(backgroundWork{Root: root, Full: full, Paths: paths})
+	scope := ""
+	if scoped, ok := store.(interface{ WriteBranch() string }); ok {
+		scope = scoped.WriteBranch()
+	}
+	work, err := json.Marshal(backgroundWork{Root: root, Scope: scope, Roots: repoPaths(cfg), Full: full, Paths: paths})
+	if err != nil {
+		return err
+	}
+	capture.result.Background, err = daemon.MergeBackground(capture.result.Background, work)
+	if err != nil {
+		return err
+	}
+	if retired, ok := store.(interface {
+		HasPendingRetirements(context.Context) (bool, error)
+	}); ok {
+		pending, err := retired.HasPendingRetirements(ctx)
+		if err != nil {
+			return err
+		}
+		if pending {
+			work, err := json.Marshal(backgroundWork{Scope: "@retirement", RetirementOnly: true})
+			if err != nil {
+				return err
+			}
+			capture.result.Background, err = daemon.MergeBackground(capture.result.Background, work)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	for _, path := range paths {
 		nodes, err := store.QueryNodes(ctx, graph.NodeFilter{FilePath: path})
 		if err != nil {

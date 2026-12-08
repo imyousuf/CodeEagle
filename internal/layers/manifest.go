@@ -15,12 +15,21 @@ import (
 )
 
 type File struct {
+	// Empty identifies legacy entries using Metadata.RepositoryID.
+	RepositoryID                    string
 	Blob, ParserVersion, ConfigHash string
 	Deleted                         bool
 }
 type Metadata struct {
 	Scope, RepositoryID, BaseCommit, HeadCommit string
-	Generation                                  uint64
+	ParentScope                                 string
+	ConfigHash                                  string
+	PathPrefix, PreviousPrefix                  string
+	PrefixChanged                               bool
+	// RetryPaths is a JSON array so metadata remains comparable for view caches.
+	RetryPaths  string
+	Generation  uint64
+	Partitioned bool
 }
 type Manifest struct {
 	Metadata
@@ -105,7 +114,14 @@ func (s *Store) Load(ctx context.Context, scope string) (Manifest, error) {
 	return m, err
 }
 func CacheKey(m Metadata, path string, f File) parsecache.Key {
-	return parsecache.Key{RepositoryID: m.RepositoryID, ParserVersion: f.ParserVersion, ConfigHash: f.ConfigHash, Path: path, Blob: f.Blob}
+	return parsecache.Key{RepositoryID: FileRepository(m, f), ParserVersion: f.ParserVersion, ConfigHash: f.ConfigHash, Path: path, Blob: f.Blob}
+}
+
+func FileRepository(m Metadata, f File) string {
+	if f.RepositoryID != "" {
+		return f.RepositoryID
+	}
+	return m.RepositoryID
 }
 
 // Replace publishes the entire manifest atomically, or leaves it unchanged.
@@ -154,6 +170,16 @@ func (s *Store) Replace(ctx context.Context, m Manifest, expected uint64) (Manif
 		}
 		if old.Generation != expected {
 			return ErrGeneration
+		}
+		// Once a scope uses repository partitions, whole-scope replacement
+		// would erase unrelated repositories. Use ReplaceRepository instead.
+		itRepo := txn.NewIterator(badger.DefaultIteratorOptions)
+		pRepo := []byte("lr\x00" + m.Scope + "\x00")
+		itRepo.Seek(pRepo)
+		partitioned := itRepo.ValidForPrefix(pRepo)
+		itRepo.Close()
+		if old.Partitioned || partitioned {
+			return errors.New("partitioned manifest requires ReplaceRepository")
 		}
 		if old.Generation > 0 && old.RepositoryID != m.RepositoryID {
 			return errors.New("layer belongs to another repository")

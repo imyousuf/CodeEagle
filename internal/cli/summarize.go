@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -70,6 +69,17 @@ func stampPackageResults(ctx context.Context, s *embedded.BranchStore, raw json.
 				owners = append(owners, n)
 			}
 		}
+		if approximate && pkg != "" {
+			// A branch may add a file to an existing main package. Package
+			// lookup uses idx:pkg; an exact file lookup alone cannot find its owner.
+			if ns, e := source.QueryNodes(ctx, graph.NodeFilter{Package: pkg, Language: language}); e == nil {
+				for _, n := range ns {
+					if summaries.IsPackage(n) && filepath.Dir(n.FilePath) == filepath.Dir(path) {
+						owners = append(owners, n)
+					}
+				}
+			}
+		}
 		for _, n := range owners {
 			if pkg != "" && n.Package != pkg {
 				continue
@@ -81,6 +91,10 @@ func stampPackageResults(ctx context.Context, s *embedded.BranchStore, raw json.
 				cache[key] = n
 				return n
 			}
+		}
+		if approximate {
+			cache[key] = layerPackageCard(ctx, s, path, pkg, language)
+			return cache[key]
 		}
 		return nil
 	}
@@ -114,6 +128,14 @@ func stampPackageResults(ctx context.Context, s *embedded.BranchStore, raw json.
 							counts[parent.Package]++
 						}
 						if parent.Properties["summary_text"] == "" {
+							if parent.Properties["layer_card"] == "true" {
+								if props == nil {
+									props = map[string]any{}
+									v["properties"] = props
+								}
+								props["package_card"] = parent.Properties["package_card"]
+								changed = true
+							}
 							break
 						}
 						if props == nil {
@@ -192,6 +214,8 @@ func primaryPackageScope(ctx context.Context, roots []string, scope string) bool
 // Incremental publication uses only file/package point indexes. The old map
 // was captured before ReplaceFile; it includes deleted owners and doc siblings.
 func publishPackageCards(ctx context.Context, cfg *config.Config, s packageStore, roots []string, old map[string]*graph.Node, force bool, only string, changed ...[]string) error {
+	ctx, closeReads := cardBlobContext(ctx)
+	defer closeReads()
 	if snapshotter, ok := s.(interface {
 		Snapshot(context.Context, func(context.Context) error) error
 	}); ok {
@@ -526,7 +550,7 @@ func buildPackageCards(ctx context.Context, cfg *config.Config, s packageStore, 
 			var readme string
 			for _, root := range roots {
 				for _, name := range []string{"README.md", "README", "readme.md"} {
-					if b, e := os.ReadFile(filepath.Join(summaries.Directory(root, dir), name)); e == nil {
+					if b, e := committedCardREADME(ctx, s, root, dir, name); e == nil {
 						readme = string(b)
 						break
 					}

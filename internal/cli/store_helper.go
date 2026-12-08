@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 )
 
@@ -26,7 +27,26 @@ func openReadOnlyBranchStore(cfg *config.Config) (*embedded.BranchStore, string,
 
 // openRawReadStore is used only by callers already holding the owner lease.
 func openRawReadStore(cfg *config.Config) (*embedded.BranchStore, string, error) {
-	return embedded.OpenReadOnlyWithScopes(cfg, repoPaths(cfg), dbPath, embedded.MeetingScope, embedded.RelationScope)
+	if branchName != "" {
+		if err := validateLayerBranch(branchName); err != nil {
+			return nil, "", err
+		}
+		reads := []string{branchName}
+		def := gitutil.DetectDefaultBranch(repoPaths(cfg))
+		if def != branchName {
+			reads = append(reads, def)
+		}
+		if mixedLayerRoots(repoPaths(cfg)) && branchName != "default" {
+			reads = append(reads, "default")
+		}
+		s, err := embedded.NewReadOnlyBranchStore(cfg.ResolveDBPath(dbPath), branchName, append(reads, embedded.MeetingScope, embedded.RelationScope))
+		return s, branchName, err
+	}
+	extra := []string{embedded.MeetingScope, embedded.RelationScope}
+	if mixedLayerRoots(repoPaths(cfg)) {
+		extra = append(extra, "default")
+	}
+	return embedded.OpenReadOnlyWithScopes(cfg, repoPaths(cfg), dbPath, extra...)
 }
 
 func openLockedBranchStore(cfg *config.Config, readOnly bool) (*embedded.BranchStore, string, error) {

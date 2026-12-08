@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
 	"github.com/imyousuf/CodeEagle/internal/parser"
@@ -26,6 +27,7 @@ type view struct {
 	dir, state, scope, source string
 	graph                     *embedded.BranchStore
 	indexer                   *indexer.Indexer
+	writer                    *sync.Mutex
 }
 
 func coreViews(b *testing.B, f *fixture) []view {
@@ -40,6 +42,7 @@ func coreViews(b *testing.B, f *fixture) []view {
 		}
 	})
 	views := make([]view, len(f.repo.Worktrees))
+	writer := &sync.Mutex{}
 	for i, dir := range f.repo.Worktrees {
 		scope := fmt.Sprintf("bench-view-%d", i)
 		g := store.View(scope, []string{scope, "main"})
@@ -50,7 +53,7 @@ func coreViews(b *testing.B, f *fixture) []view {
 		registry.Register(markdown.NewParser())
 		registry.Register(manifest.NewParser())
 		idx := indexer.NewIndexer(indexer.IndexerConfig{
-			GraphStore: g, ParserRegistry: registry, Logger: quiet,
+			GraphStore: g, LayerStore: g, ParserRegistry: registry, Logger: quiet,
 			RepoRoots: []string{dir}, NonGitRoots: map[string]bool{dir: !indexer.IsGitRepo(dir)},
 			WatcherConfig: &watcher.WatcherConfig{Paths: []string{dir}, ExcludePatterns: f.cfg.Watch.Exclude},
 		})
@@ -58,7 +61,7 @@ func coreViews(b *testing.B, f *fixture) []view {
 		if err := os.Mkdir(state, 0o755); err != nil {
 			b.Fatal(err)
 		}
-		v := view{dir: dir, state: state, scope: scope, graph: g, indexer: idx}
+		v := view{dir: dir, state: state, scope: scope, graph: g, indexer: idx, writer: writer}
 		for _, path := range f.repo.Sources {
 			if _, err := os.Stat(filepath.Join(dir, path)); err == nil {
 				v.source = path
@@ -77,7 +80,17 @@ func coreViews(b *testing.B, f *fixture) []view {
 }
 
 func (v view) sync() error {
+	v.writer.Lock()
+	defer v.writer.Unlock()
 	return indexer.SyncFiles(context.Background(), v.indexer, []string{v.dir}, v.state, false, v.scope)
+}
+
+func (v view) read() (*embedded.BranchStore, error) {
+	branch, reads, err := gitutil.ResolveReadBranches([]string{v.dir})
+	if err != nil {
+		return nil, err
+	}
+	return v.graph.View(branch, reads).WithDirtyLayers(context.Background(), []string{v.dir})
 }
 
 // These are core concurrency baselines over one Badger handle, not daemon or
@@ -132,9 +145,17 @@ func concurrentWorkload(b *testing.B, checkout bool) {
 					began := time.Now()
 					// Stats supplies an error-returning read alongside keyword
 					// search (whose API intentionally has no error return).
-					_, err := v.graph.Stats(context.Background())
-					if hits := search.KeywordSearch(context.Background(), v.graph, "helper"); len(hits.Hits) == 0 && err == nil {
-						err = fmt.Errorf("empty concurrent keyword query")
+					g, err := v.read()
+					if err == nil {
+						err = g.Snapshot(context.Background(), func(ctx context.Context) error {
+							if _, e := g.Stats(ctx); e != nil {
+								return e
+							}
+							if hits := search.KeywordSearch(ctx, g, "helper"); len(hits.Hits) == 0 {
+								return fmt.Errorf("empty concurrent keyword query")
+							}
+							return nil
+						})
 					}
 					events <- event{duration: time.Since(began), err: err}
 				}

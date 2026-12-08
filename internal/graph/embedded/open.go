@@ -10,24 +10,33 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/layers"
 )
 
-// Include only a published dirty manifest. Legacy sync still writes to the
-// committed scope until production layer activation in p3-advance.
+// Include only a published dirty manifest belonging to this checkout.
 func (s *BranchStore) includeDirtyLayer(paths []string) error {
-	if len(paths) == 0 {
-		return nil
+	v, err := s.WithDirtyLayers(context.Background(), paths)
+	if err == nil {
+		s.readBranches = v.readBranches
 	}
-	id, err := gitutil.ResolveIdentity(paths[0])
-	if err != nil {
-		return nil
+	return err
+}
+
+// WithDirtyLayers selects only published dirty layers belonging to the current
+// checkout's parent. It is snapshot-aware and never mutates the owner's view.
+func (s *BranchStore) WithDirtyLayers(ctx context.Context, paths []string) (*BranchStore, error) {
+	v := s.View(s.writeBranch, s.readBranches)
+	for _, path := range paths {
+		id, err := gitutil.ResolveIdentity(path)
+		if err != nil {
+			continue
+		}
+		meta, err := layers.NewStore(s.LayerStorage()).RepositoryState(ctx, id.DirtyScope(), id.RepositoryID)
+		if err != nil {
+			return nil, err
+		}
+		if meta.Generation > 0 && (meta.ParentScope == "" || meta.ParentScope == id.CommittedScope()) {
+			v.readBranches = appendScopes([]string{id.DirtyScope()}, v.readBranches...)
+		}
 	}
-	meta, err := layers.NewStore(s.LayerStorage()).Metadata(context.Background(), id.DirtyScope())
-	if err != nil {
-		return err
-	}
-	if meta.Generation > 0 {
-		s.readBranches = appendScopes([]string{id.DirtyScope()}, s.readBranches...)
-	}
-	return nil
+	return v, nil
 }
 
 // OpenReadOnly opens a read-only BranchStore using the config. It resolves

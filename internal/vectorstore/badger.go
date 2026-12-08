@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 
@@ -26,6 +27,7 @@ const (
 // BadgerPersistence keeps a vector index's chunks, text hashes and metadata
 // in a BadgerDB of its own (vec.db) and the index itself in a file (vec.idx).
 type BadgerPersistence struct {
+	gcMu    sync.Mutex
 	db      *badger.DB
 	idxPath string
 }
@@ -81,6 +83,8 @@ func openBadgerReadOnly(dbPath string) (*badger.DB, error) {
 
 // PutChunk stores a chunk as JSON under chunk:<key>.
 func (b *BadgerPersistence) PutChunk(key string, entry ChunkEntry) error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -127,6 +131,8 @@ func (b *BadgerPersistence) EachChunkKey(fn func(key string)) error {
 
 // DeleteNode removes a node's chunks and its text hash.
 func (b *BadgerPersistence) DeleteNode(nodeID string) error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
 	b.deleteByPrefix([]byte(prefixChunk + nodeID + ":"))
 	_ = b.db.Update(func(txn *badger.Txn) error { return txn.Delete([]byte(prefixText + nodeID)) })
 	return nil
@@ -179,6 +185,8 @@ func (b *BadgerPersistence) NodeChunkKeys(id string) ([]string, error) {
 // ReplaceNode atomically publishes all chunks and the legacy text hash. Cache
 // keys are separate and survive both replacement and full-index Clear.
 func (b *BadgerPersistence) ReplaceNode(id string, chunks []ChunkEntry, hash string) error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
 	return b.db.Update(func(txn *badger.Txn) error {
 		prefix := []byte(prefixChunk + id + ":")
 		opts := badger.DefaultIteratorOptions
@@ -257,6 +265,8 @@ func (b *BadgerPersistence) TextHashes() (map[string]string, error) {
 
 // Clear removes every chunk and text hash.
 func (b *BadgerPersistence) Clear() error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
 	b.deleteByPrefix([]byte(prefixChunk))
 	b.deleteByPrefix([]byte(prefixText))
 	return nil

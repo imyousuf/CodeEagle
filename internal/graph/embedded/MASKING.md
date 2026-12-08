@@ -44,6 +44,12 @@ scope discovery also retain their administrative/global semantics. Layer
 lifecycle/GC and administrative manifest migration belong to p3-advance.
 `PhysicalView` explicitly provides unmasked graph-row reads for administrative
 inspection; layer storage tests use it to verify no materialized layer rows.
+Logical retirement is an exception to physical reads and export: once the
+retirement marker publishes with a manifest and migration ledger, the legacy
+rows are deleted from every new view. Old snapshots retain their old rows.
+Oversized retirements leave physical deletion to bounded background batches;
+the durable cursor resumes on worker startup without another save. The marker
+remains after cleanup so expiry cannot resurrect legacy rows.
 ListBranches includes manifest scopes as well as physical graph scopes.
 
 Search uses a snapshot and scans visible nodes for layered keyword candidates.

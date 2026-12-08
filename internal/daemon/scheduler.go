@@ -36,11 +36,17 @@ type JobResult struct {
 }
 
 type BackgroundWork struct {
-	SummariesOnly bool
-	Root          string
-	Full          bool
-	Paths         []string
-	Meetings      bool
+	// Items is an envelope for independent corpora. Empty preserves the
+	// persisted single-root format used by earlier daemons.
+	Items          []BackgroundWork `json:",omitempty"`
+	Scope          string           `json:",omitempty"`
+	Roots          []string         `json:",omitempty"`
+	SummariesOnly  bool
+	RetirementOnly bool `json:",omitempty"`
+	Root           string
+	Full           bool
+	Paths          []string
+	Meetings       bool
 }
 
 type BackgroundResult struct {
@@ -64,8 +70,27 @@ func unionStrings(a, b []string) []string {
 }
 
 func mergeBackground(old, next json.RawMessage) (json.RawMessage, error) {
+	return MergeBackground(old, next)
+}
+
+func (w BackgroundWork) Corpora() []BackgroundWork {
+	if len(w.Items) == 0 {
+		return []BackgroundWork{w}
+	}
+	var out []BackgroundWork
+	for _, item := range w.Items {
+		out = append(out, item.Corpora()...)
+	}
+	return out
+}
+
+// MergeBackground preserves independent root/scope work across coalesced saves.
+func MergeBackground(old, next json.RawMessage) (json.RawMessage, error) {
 	if len(old) == 0 {
 		return next, nil
+	}
+	if len(next) == 0 {
+		return old, nil
 	}
 	var a, b BackgroundWork
 	if err := json.Unmarshal(old, &a); err != nil {
@@ -74,9 +99,69 @@ func mergeBackground(old, next json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(next, &b); err != nil {
 		return nil, err
 	}
-	b.Paths = unionStrings(a.Paths, b.Paths)
-	b.Full = a.Full || b.Full
-	return json.Marshal(b)
+	items := a.Corpora()
+	for _, item := range b.Corpora() {
+		found := false
+		for i := range items {
+			if items[i].Root == item.Root && items[i].Scope == item.Scope {
+				item.Paths = unionStrings(items[i].Paths, item.Paths)
+				item.Roots = unionStrings(items[i].Roots, item.Roots)
+				item.Full = item.Full || items[i].Full
+				item.SummariesOnly = item.SummariesOnly && items[i].SummariesOnly
+				items[i] = item
+				found = true
+				break
+			}
+		}
+		if !found {
+			items = append(items, item)
+		}
+	}
+	if len(items) == 1 {
+		return json.Marshal(items[0])
+	}
+	return json.Marshal(BackgroundWork{Items: items})
+}
+
+// RunBackgroundCorpora dispatches every corpus even when another has no work
+// (for example, vectors on a feature branch). Continuations retain their scope.
+func RunBackgroundCorpora(ctx context.Context, job JobState, run func(context.Context, JobState) (BackgroundResult, error)) (BackgroundResult, error) {
+	var work BackgroundWork
+	if err := json.Unmarshal(job.Background, &work); err != nil {
+		return BackgroundResult{}, err
+	}
+	var result BackgroundResult
+	retirementOnly := true
+	for _, item := range work.Corpora() {
+		retirementOnly = retirementOnly && item.RetirementOnly
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		part := job
+		var err error
+		part.Background, err = json.Marshal(item)
+		if err != nil {
+			return result, err
+		}
+		r, err := run(ctx, part)
+		if err != nil {
+			return result, err
+		}
+		result.PendingIDs = unionStrings(result.PendingIDs, r.PendingIDs)
+		result.Continuation, err = MergeBackground(result.Continuation, r.Continuation)
+		if err != nil {
+			return result, err
+		}
+		if !r.RetryAt.IsZero() && (result.RetryAt.IsZero() || r.RetryAt.Before(result.RetryAt)) {
+			result.RetryAt = r.RetryAt
+		}
+	}
+	if retirementOnly {
+		// A cleanup continuation does not reconcile embeddings. Preserve the
+		// count last reported by the corpus work that preceded it.
+		result.PendingIDs = job.PendingIDs
+	}
+	return result, nil
 }
 
 func backgroundBackoff(failures int) time.Duration {

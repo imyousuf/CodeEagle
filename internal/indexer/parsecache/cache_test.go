@@ -26,6 +26,42 @@ func testCache(t *testing.T) *Cache {
 	return New(db)
 }
 
+func TestSnapshotSurvivesArtifactGC(t *testing.T) {
+	c := testCache(t)
+	ctx := context.Background()
+	k := key()
+	if err := c.Put(ctx, k, &Entry{FilePath: k.Path}); err != nil {
+		t.Fatal(err)
+	}
+	txn := c.db.NewTransaction(false)
+	defer txn.Discard()
+	snapshot := WithReadTransaction(ctx, c.db, txn)
+	raw, _ := k.Bytes()
+	if err := c.db.Update(func(txn *badger.Txn) error { return txn.Delete(raw) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := c.Get(ctx, k); err != nil || hit {
+		t.Fatalf("current read hit=%v err=%v", hit, err)
+	}
+	if _, hit, err := c.Get(snapshot, k); err != nil || !hit {
+		t.Fatalf("snapshot read hit=%v err=%v", hit, err)
+	}
+}
+
+func TestForeignSnapshotIgnored(t *testing.T) {
+	c, other := testCache(t), testCache(t)
+	ctx := context.Background()
+	k := key()
+	if err := c.Put(ctx, k, &Entry{FilePath: k.Path}); err != nil {
+		t.Fatal(err)
+	}
+	txn := other.db.NewTransaction(false)
+	defer txn.Discard()
+	if _, hit, err := c.Get(WithReadTransaction(ctx, other.db, txn), k); err != nil || !hit {
+		t.Fatalf("foreign snapshot hit=%v err=%v", hit, err)
+	}
+}
+
 func TestPersistenceLosslessNamesAndConfigHash(t *testing.T) {
 	dir := t.TempDir()
 	open := func() *badger.DB {

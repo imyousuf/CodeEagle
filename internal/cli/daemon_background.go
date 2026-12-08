@@ -14,17 +14,45 @@ import (
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"github.com/imyousuf/CodeEagle/pkg/llm"
 	"path/filepath"
+	"time"
 )
 
 func (o *daemonOwner) runBackground(ctx context.Context, job daemon.JobState) (daemon.BackgroundResult, error) {
+	return daemon.RunBackgroundCorpora(ctx, job, o.runBackgroundCorpus)
+}
+
+func (o *daemonOwner) runBackgroundCorpus(ctx context.Context, job daemon.JobState) (daemon.BackgroundResult, error) {
 	var result daemon.BackgroundResult
 	var work backgroundWork
 	if err := json.Unmarshal(job.Background, &work); err != nil {
 		return result, err
 	}
+	if work.RetirementOnly {
+		o.write.Lock()
+		_, err := o.graph.CleanupRetiredLayers(ctx, 256)
+		o.write.Unlock()
+		if err != nil {
+			return result, err
+		}
+		pending, err := o.graph.HasPendingRetirements(ctx)
+		if err != nil {
+			return result, err
+		}
+		if pending {
+			result.Continuation = job.Background
+			result.RetryAt = time.Now().Add(300 * time.Millisecond)
+		}
+		return result, nil
+	}
 	cfg, err := o.viewConfig(daemon.Request{ViewRoot: work.Root})
 	if err != nil {
 		return result, err
+	}
+	if len(work.Roots) > 0 {
+		cfg = configForRoots(cfg, work.Roots)
+	}
+	if work.Scope != "" {
+		ctx = context.WithValue(ctx, layerBranchKey{}, work.Scope)
 	}
 	ctx = context.WithValue(ctx, daemonOwnerKey{}, o)
 	if work.Meetings {
@@ -32,6 +60,9 @@ func (o *daemonOwner) runBackground(ctx context.Context, job daemon.JobState) (d
 			return result, fmt.Errorf("meeting background handler unavailable")
 		}
 		return result, o.meetings(ctx, cfg)
+	}
+	if err := o.maintainLayers(ctx, cfg); err != nil {
+		return result, err
 	}
 	store, branch, err := ownerSyncStore(ctx, cfg, repoPaths(cfg))
 	if err != nil {

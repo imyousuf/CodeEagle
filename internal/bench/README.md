@@ -55,14 +55,16 @@ start barrier. It reports `save_p95_ns`, `query_p95_ns`, `queries/op`, and
 after each checkout. These measurements include scheduling, disk writes and
 core sync work. Collected per-file errors are checked after workers finish.
 
-There is no daemon or layer pinning yet. Concurrency benchmarks deliberately
+Concurrency benchmarks deliberately
 use borrowed views over one shared Badger handle, bypassing CLI database-open
 locks; they measure core concurrency, not separate CLI processes or snapshot
-correctness. MainAdvance currently measures fully materialized live branch
-scopes, and ReopenIndex is a persistence-restart baseline, not a daemon restart.
+correctness. RunSync benchmarks now publish sparse branch manifests;
+MainAdvance measures pinning their old main blobs before atomic graph/link
+publication. ReopenIndex is a persistence-restart baseline, not a daemon restart.
 These are explicit workloads to rewire as later phases add the daemon/layers.
-Existing branch/worktree indexing behavior and vector sharing remain observable
-in the RunSync benchmarks; this activity does not fix them.
+The concurrency harness publishes production manifests through its indexers,
+serializes code publications with one owner mutex, and reads each current view
+inside a snapshot. It measures the layered core, without socket transport.
 
 Increase fixture size with `CE_BENCH_FILES` (minimum 256), worker count with
 `CE_BENCH_WORKTREES` (default 4), detached workers with `CE_BENCH_DETACHED`

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -19,14 +20,21 @@ type exportRecord struct {
 }
 
 // Export writes all nodes and edges from the write branch to w in JSON-lines format.
-func (s *BranchStore) Export(_ context.Context, w io.Writer) error {
-	return s.ExportBranch(context.Background(), w, s.writeBranch)
+func (s *BranchStore) Export(ctx context.Context, w io.Writer) error {
+	return s.ExportBranch(ctx, w, s.writeBranch)
 }
 
 // ExportBranch writes all nodes and edges for the given branch to w in JSON-lines format.
-func (s *BranchStore) ExportBranch(_ context.Context, w io.Writer, branch string) error {
+func (s *BranchStore) ExportBranch(ctx context.Context, w io.Writer, branch string) error {
 	enc := json.NewEncoder(w)
-	return s.db.View(func(txn *badger.Txn) error {
+	return s.read(ctx, func(txn *badger.Txn) error {
+		// Retired rows are logically deleted even while background cleanup is
+		// still removing their physical keys. Never export them for re-import.
+		if _, err := txn.Get(retiredKey(branch)); err == nil {
+			return nil
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
+			return err
+		}
 		// Export nodes.
 		if err := scanBranchNodes(txn, branch, func(node *graph.Node) bool {
 			data, err := json.Marshal(node)

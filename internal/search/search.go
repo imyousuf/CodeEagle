@@ -132,6 +132,17 @@ func (v maskedVectors) Search(ctx context.Context, q string, k int) ([]Hit, erro
 		if masked || vectorstore.EmbeddableText(h.Node) != vectorstore.EmbeddableText(n) {
 			continue
 		}
+		if validator, ok := v.VectorSearcher.(interface {
+			VectorMatches(context.Context, *graph.Node) (bool, error)
+		}); ok {
+			current, err := validator.VectorMatches(ctx, n)
+			if err != nil {
+				return nil, err
+			}
+			if !current {
+				continue
+			}
+		}
 		h.Node = n
 		out = append(out, h)
 	}

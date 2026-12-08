@@ -1,9 +1,11 @@
 package gitutil
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -35,7 +37,42 @@ func CommonGitDir(path string) (string, error) {
 }
 
 func ResolveIdentity(path string) (*Identity, error) {
-	root, err := runGit(path, "rev-parse", "--show-toplevel")
+	return ResolveIdentityContext(context.Background(), path)
+}
+func identityGit(ctx context.Context, path string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = path
+	b, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return string(b), nil
+}
+func ResolveIdentityContext(ctx context.Context, path string) (*Identity, error) {
+	// One probe avoids four process starts on every worktree query. Older
+	// Git versions and paths containing newlines use the individual probes,
+	// whose outputs do not need to be split into records.
+	batched := map[string]string{}
+	if raw, err := identityGit(ctx, path, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--absolute-git-dir", "--abbrev-ref", "HEAD"); err == nil {
+		parts := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+		if len(parts) == 4 && filepath.IsAbs(parts[0]) && filepath.IsAbs(parts[1]) && filepath.IsAbs(parts[2]) {
+			batched["rev-parse --show-toplevel"] = parts[0]
+			batched["rev-parse --git-common-dir"] = parts[1]
+			batched["rev-parse --absolute-git-dir"] = parts[2]
+			batched["rev-parse --abbrev-ref HEAD"] = parts[3]
+		}
+	}
+	run := func(path string, args ...string) (string, error) {
+		if value, ok := batched[strings.Join(args, " ")]; ok {
+			return value, nil
+		}
+		b, e := identityGit(ctx, path, args...)
+		return strings.TrimSpace(b), e
+	}
+	root, err := run(path, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +80,7 @@ func ResolveIdentity(path string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	common, err := runGit(root, "rev-parse", "--git-common-dir")
+	common, err := run(root, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +91,7 @@ func ResolveIdentity(path string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	gd, err := runGit(root, "rev-parse", "--absolute-git-dir")
+	gd, err := run(root, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +99,7 @@ func ResolveIdentity(path string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	branch, err := GetCurrentBranch(root)
+	branch, err := run(root, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return nil, err
 	}
@@ -103,8 +140,8 @@ func MainWorktreeRoot(path string) (string, error) {
 }
 
 // ResolveReadBranches is the checked entry point used by database opens.
-// Until p3-layers supplies sparse manifests, dirty edits share the committed
-// scope. Selecting a fresh dirty scope here would force a full copy on save.
+// This supplies committed scopes. The graph read adapter prepends the
+// checkout's published dirty manifest inside the request snapshot.
 func ResolveReadBranches(paths []string) (string, []string, error) {
 	if len(paths) == 0 {
 		return "default", []string{"default", "main"}, nil
@@ -127,18 +164,32 @@ func ResolveReadBranches(paths []string) (string, []string, error) {
 
 // LiveWorktreeScopes uses NUL records, preserving spaces/newlines in roots.
 func LiveWorktreeScopes(path string) (map[string]bool, error) {
-	common, err := CommonGitDir(path)
+	return LiveWorktreeScopesContext(context.Background(), path)
+}
+func LiveWorktreeScopesContext(ctx context.Context, path string) (map[string]bool, error) {
+	common, err := identityGit(ctx, path, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return nil, err
+	}
+	common = strings.TrimSpace(common)
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(path, common)
+	}
+	common, err = canonical(common)
 	if err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256([]byte(common))
 	repositoryID := fmt.Sprintf("%x", sum[:12])
-	out, err := runGitRaw(path, "worktree", "list", "--porcelain", "-z")
+	out, err := identityGit(ctx, path, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
 	}
 	live := map[string]bool{}
 	for _, record := range strings.Split(out, "\x00\x00") {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		fields := strings.Split(record, "\x00")
 		if len(fields) == 0 || !strings.HasPrefix(fields[0], "worktree ") {
 			continue
@@ -177,6 +228,9 @@ func LiveWorktreeScopes(path string) (map[string]bool, error) {
 		id := Identity{RepositoryID: repositoryID, ViewID: view, Branch: "HEAD"}
 		live[id.DirtyScope()] = true
 		for _, field := range fields {
+			if branch, ok := strings.CutPrefix(field, "branch refs/heads/"); ok {
+				live[branch] = true
+			}
 			if field == "detached" {
 				live[id.CommittedScope()] = true
 			}

@@ -90,6 +90,20 @@ type Cache struct {
 }
 
 func New(db *badger.DB) *Cache { return &Cache{db: db, flights: map[string]*flight{}} }
+
+type readTransactionKey struct{}
+type readTransaction struct {
+	db  *badger.DB
+	txn *badger.Txn
+}
+
+// WithReadTransaction shares the owner's snapshot with artifact lookups. The
+// owner must supply a transaction from db and keep it alive until reads finish.
+// A cache for a different database ignores this context value.
+func WithReadTransaction(ctx context.Context, db *badger.DB, txn *badger.Txn) context.Context {
+	return context.WithValue(ctx, readTransactionKey{}, readTransaction{db, txn})
+}
+
 func (c *Cache) read(ctx context.Context, key []byte) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -98,14 +112,20 @@ func (c *Cache) read(ctx context.Context, key []byte) ([]byte, bool, error) {
 		return nil, false, errors.New("parse cache requires a database")
 	}
 	var data []byte
-	err := c.db.View(func(txn *badger.Txn) error {
+	read := func(txn *badger.Txn) error {
 		item, err := txn.Get(key)
 		if err != nil {
 			return err
 		}
 		data, err = item.ValueCopy(nil)
 		return err
-	})
+	}
+	var err error
+	if held, ok := ctx.Value(readTransactionKey{}).(readTransaction); ok && held.db == c.db && held.txn != nil {
+		err = read(held.txn)
+	} else {
+		err = c.db.View(read)
+	}
 	if errors.Is(err, badger.ErrKeyNotFound) {
 		return nil, false, nil
 	}

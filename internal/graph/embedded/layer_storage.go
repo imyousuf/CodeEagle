@@ -2,6 +2,7 @@ package embedded
 
 import (
 	"context"
+	"errors"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
 )
@@ -28,10 +29,20 @@ func (s *LayerStorage) Update(ctx context.Context, scope string, fn func(*badger
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.store.View(scope, []string{scope}).updateTracked(func(txn *badger.Txn) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return fn(txn)
-	})
+	update := func(eager bool) error {
+		return s.store.View(scope, []string{scope}).updateTracked(func(txn *badger.Txn) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fn(txn); err != nil {
+				return err
+			}
+			return retireLayerInTxn(ctx, txn, scope, eager)
+		})
+	}
+	err := update(true)
+	if errors.Is(err, badger.ErrTxnTooBig) {
+		return update(false)
+	}
+	return err
 }

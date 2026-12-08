@@ -64,6 +64,7 @@ func (s *BranchStore) View(write string, reads []string) *BranchStore {
 
 // PhysicalView exposes stored graph rows for administrative inspection, not
 // the synthesized view. It is borrowed and does not own the database handle.
+// Logically retired rows stay hidden while background cleanup removes them.
 func (s *BranchStore) PhysicalView(write string, reads []string) *BranchStore {
 	v := s.View(write, reads)
 	v.physical = true
@@ -715,7 +716,16 @@ func (s *BranchStore) Stats(ctx context.Context) (*graph.GraphStats, error) {
 		if err != nil {
 			return nil, err
 		}
-		edges, err := v.edges(ctx, "", "")
+		visible := make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			visible[n.ID] = true
+		}
+		// Stats owns these decoded nodes and never returns them. Reuse them
+		// for subsequent reads of this snapshot, returning copies to callers.
+		if snapshot, ok := ctx.Value(snapshotKey{}).(snapshotTxn); ok && snapshot.db == s.db {
+			snapshot.nodes[v] = nodes
+		}
+		edges, err := v.edgesWithNodes(ctx, "", "", visible)
 		if err != nil {
 			return nil, err
 		}

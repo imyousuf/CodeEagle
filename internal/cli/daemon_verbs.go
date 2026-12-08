@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/daemon"
@@ -17,8 +18,9 @@ import (
 // The cache contains only read-only library data. Per-call Store/Speakers
 // pointers are set on a shallow library copy, never on this cached instance.
 type verbCache struct {
-	lib   *relations.Library
-	stamp time.Time
+	lib     *relations.Library
+	stamp   time.Time
+	viewKey string
 }
 type verbRequest struct {
 	Method, Target, Since string
@@ -26,6 +28,10 @@ type verbRequest struct {
 }
 
 func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, error) {
+	selection := selectedLayerBranch(ctx)
+	if err := validateLayerBranch(selection); err != nil {
+		return "", err
+	}
 	fresh, _ := ctx.Value(freshKey{}).(bool)
 	connect := daemon.ConnectOrReadLock
 	if fresh {
@@ -34,7 +40,7 @@ func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, erro
 	client, lock, err := connect(ctx, v.cfg.ResolveDBPath(dbPath))
 	if err != nil {
 		if errors.Is(err, daemon.ErrOwned) {
-			if cached := v.cache.Load(); cached != nil {
+			if cached := v.cache.Load(); cached != nil && selection == "" && !layerSyncEnabled(repoPaths(v.cfg)) && !mixedLayerRoots(repoPaths(v.cfg)) {
 				copy := *cached.lib
 				local := newVerbs(v.cfg)
 				local.local = true
@@ -45,6 +51,27 @@ func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, erro
 			return "", embedded.ErrBusy
 		}
 		return "", err
+	}
+	lazy := false
+	if lock != nil && (layerSyncEnabled(repoPaths(v.cfg)) || mixedLayerRoots(repoPaths(v.cfg))) {
+		s, _, openErr := openRawReadStore(v.cfg)
+		if openErr != nil {
+			lock.Close()
+			return "", openErr
+		}
+		lazy, err = needsLayerRead(ctx, s, v.cfg)
+		s.Close()
+		if err != nil {
+			lock.Close()
+			return "", err
+		}
+		if lazy && !fresh {
+			lock.Close()
+			client, lock, err = daemon.ConnectOrLock(ctx, v.cfg.ResolveDBPath(dbPath))
+			if err != nil {
+				return "", err
+			}
+		}
 	}
 	if client != nil {
 		payload, err := json.Marshal(request)
@@ -60,20 +87,24 @@ func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, erro
 		if len(roots) > 0 {
 			view = roots[0]
 		}
-		response, err := client.Call(ctx, daemon.Request{Operation: op, ViewRoot: view, Payload: payload, Fresh: fresh})
+		response, err := client.Call(ctx, daemon.Request{Operation: op, ViewRoot: view, Payload: payload, Fresh: fresh, Branch: selection})
 		if err != nil {
 			return "", err
+		}
+		if selection != "" && response.Branch != selection {
+			return "", fmt.Errorf("daemon does not support the requested branch view")
 		}
 		var out string
 		err = json.Unmarshal(response.Payload, &out)
 		return out, err
 	}
 	defer lock.Close()
-	if fresh {
+	if fresh || lazy {
 		cfg := *v.cfg
 		cfg.Graph.DBPath = lock.Path
 		log := func(string, ...any) {}
-		if err := RunSync(context.WithValue(ctx, directLeaseKey{}, true), &cfg, repoPaths(&cfg), false, false, log, log); err != nil {
+		syncCtx := context.WithValue(context.WithValue(ctx, directLeaseKey{}, true), captureKey{}, &backgroundCapture{})
+		if err := RunSync(syncCtx, &cfg, repoPaths(&cfg), false, false, log, log); err != nil {
 			return "", err
 		}
 	}
@@ -83,13 +114,14 @@ func (v *verbs) dispatch(ctx context.Context, request verbRequest) (string, erro
 		copy := *cached.lib
 		local.lib = &copy
 		local.stamp = cached.stamp
+		local.viewKey = cached.viewKey
 	}
 	defer func() {
 		if local.lib != nil {
 			copy := *local.lib
 			copy.Store = nil
 			copy.Speakers = nil
-			v.cache.Store(&verbCache{lib: &copy, stamp: local.stamp})
+			v.cache.Store(&verbCache{lib: &copy, stamp: local.stamp, viewKey: local.viewKey})
 		}
 		local.Close()
 	}()
@@ -121,6 +153,16 @@ type ownerVectorView struct {
 	graph graph.Store
 }
 
+func (v ownerVectorView) VectorMatches(ctx context.Context, node *graph.Node) (bool, error) {
+	validator, ok := v.VectorSearcher.(interface {
+		VectorMatches(context.Context, *graph.Node) (bool, error)
+	})
+	if !ok {
+		return false, nil
+	}
+	return validator.VectorMatches(ctx, node)
+}
+
 func (v ownerVectorView) Search(ctx context.Context, query string, limit int) ([]search.Hit, error) {
 	hits, err := v.VectorSearcher.Search(ctx, query, limit)
 	if err != nil {
@@ -134,6 +176,28 @@ func (v ownerVectorView) Search(ctx context.Context, query string, limit int) ([
 		node, err := v.graph.GetNode(ctx, hit.Node.ID)
 		if err != nil {
 			continue
+		}
+		if scoped, ok := v.graph.(*embedded.BranchStore); ok {
+			layered, err := scoped.HasLayers(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if layered {
+				masked, err := scoped.LayerOwnsPath(ctx, node.FilePath)
+				if err != nil {
+					return nil, err
+				}
+				if masked {
+					continue
+				}
+				valid, err := v.VectorMatches(ctx, node)
+				if err != nil {
+					return nil, err
+				}
+				if !valid {
+					continue
+				}
+			}
 		}
 		hit.Node = node
 		out = append(out, hit)

@@ -23,6 +23,10 @@ type Builder struct {
 	Cache                    *parsecache.Cache
 	RepositoryID, PathPrefix string
 	Select                   func(string) (parser.Parser, string, string)
+	// Failed optionally preserves a prior successful version (or masks a
+	// first-seen path) while the caller records a durable retry. Storage and
+	// cancellation errors must still fail the job.
+	Failed func(string, error) (File, bool)
 }
 
 func (b *Builder) graphPath(p string) (string, error) {
@@ -110,6 +114,12 @@ func (b *Builder) Committed(ctx context.Context, root, scope, base, head string)
 		}
 		f := File{Blob: c.NewOID, ParserVersion: version, ConfigHash: config}
 		if _, _, err := b.Cache.ParseBlob(ctx, CacheKey(m.Metadata, p, f), parser, reader); err != nil {
+			if b.Failed != nil && ctx.Err() == nil {
+				if prior, ok := b.Failed(p, err); ok {
+					m.Files[p] = prior
+					continue
+				}
+			}
 			return m, err
 		}
 		m.Files[p] = f
@@ -174,6 +184,12 @@ func (b *Builder) Dirty(ctx context.Context, root, scope, head string) (Manifest
 		hash := fmt.Sprintf("%x", sha256.Sum256(data))
 		f := File{Blob: hash, ParserVersion: version, ConfigHash: config}
 		if _, _, err := b.Cache.Parse(ctx, CacheKey(m.Metadata, p, f), parser, data); err != nil {
+			if b.Failed != nil && ctx.Err() == nil {
+				if prior, ok := b.Failed(p, err); ok {
+					m.Files[p] = prior
+					continue
+				}
+			}
 			return m, err
 		}
 		m.Files[p] = f

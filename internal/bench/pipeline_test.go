@@ -88,8 +88,8 @@ func BenchmarkNewBranch(b *testing.B) {
 	}
 }
 
-// Until layers exist this measures main advancing with live materialized
-// branch scopes. Keeping the workload makes the later pinning cost comparable.
+// Main advances with live sparse branch manifests. Keeping the workload
+// unchanged makes the pinning cost comparable to the materialized baseline.
 func BenchmarkMainAdvance(b *testing.B) {
 	live := envInt(b, "CE_BENCH_LIVE_BRANCHES", 3)
 	for _, count := range []int{0, live} {
@@ -238,7 +238,7 @@ func BenchmarkVectorReconcile(b *testing.B) {
 	}
 }
 
-// No daemon exists yet: measure persisted index reopening and its first query.
+// Measure persisted index reopening and its first query, without socket startup.
 func BenchmarkReopenIndex(b *testing.B) {
 	f := newFixture(b, fixtureOptions(0))
 	if err := f.sync(false); err != nil {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/transcript"
 	"github.com/imyousuf/CodeEagle/internal/watcher"
@@ -28,18 +29,22 @@ type fileReplacer interface {
 
 // IndexerConfig holds configuration for the Indexer.
 type IndexerConfig struct {
-	GraphStore     graph.Store
-	ParserRegistry *parser.Registry
-	WatcherConfig  *watcher.WatcherConfig
-	RepoRoots      []string        // repository root paths for abs→rel path conversion
-	NonGitRoots    map[string]bool // non-git repo roots that need basename prefix in relative paths
-	Verbose        bool
-	Logger         func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
-	LLMClient      llm.Client                       // optional client for explicit RunSummarization calls only
-	AutoSummarize  bool                             // legacy opt-in for explicit RunSummarization; never run by Start
-	PostIndexHook  func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
-	PostChangeHook func(ctx context.Context) error  // optional model-free hook after a successful watch event
-	ShowProgress   bool                             // show progress bars during sync/index (independent of Verbose)
+	LayerStore        *embedded.BranchStore
+	LayerConfigHash   string
+	LayerBranch       string
+	BeforeMainPublish func(context.Context, embedded.MainBatch) error
+	GraphStore        graph.Store
+	ParserRegistry    *parser.Registry
+	WatcherConfig     *watcher.WatcherConfig
+	RepoRoots         []string        // repository root paths for abs→rel path conversion
+	NonGitRoots       map[string]bool // non-git repo roots that need basename prefix in relative paths
+	Verbose           bool
+	Logger            func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
+	LLMClient         llm.Client                       // optional client for explicit RunSummarization calls only
+	AutoSummarize     bool                             // legacy opt-in for explicit RunSummarization; never run by Start
+	PostIndexHook     func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
+	PostChangeHook    func(ctx context.Context) error  // optional model-free hook after a successful watch event
+	ShowProgress      bool                             // show progress bars during sync/index (independent of Verbose)
 	// MarkTranscripts records, on a document that turns out to be a meeting
 	// transcript, that it is one.
 	//
@@ -62,21 +67,25 @@ type IndexStats struct {
 
 // Indexer orchestrates file parsing and knowledge graph updates.
 type Indexer struct {
-	store           graph.Store
-	registry        *parser.Registry
-	wcfg            *watcher.WatcherConfig
-	matcher         *watcher.GitIgnoreMatcher
-	repoRoots       []string
-	recordedRoots   []string        // stable main-checkout roots paired with read roots
-	nonGitRoots     map[string]bool // non-git repo roots needing basename prefix
-	verbose         bool
-	showProgress    bool
-	log             func(format string, args ...any)
-	llmClient       llm.Client
-	autoSummarize   bool
-	markTranscripts bool
-	postIndexHook   func(ctx context.Context) error
-	postChangeHook  func(ctx context.Context) error
+	layerStore        *embedded.BranchStore
+	layerConfigHash   string
+	layerBranch       string
+	beforeMainPublish func(context.Context, embedded.MainBatch) error
+	store             graph.Store
+	registry          *parser.Registry
+	wcfg              *watcher.WatcherConfig
+	matcher           *watcher.GitIgnoreMatcher
+	repoRoots         []string
+	recordedRoots     []string        // stable main-checkout roots paired with read roots
+	nonGitRoots       map[string]bool // non-git repo roots needing basename prefix
+	verbose           bool
+	showProgress      bool
+	log               func(format string, args ...any)
+	llmClient         llm.Client
+	autoSummarize     bool
+	markTranscripts   bool
+	postIndexHook     func(ctx context.Context) error
+	postChangeHook    func(ctx context.Context) error
 
 	mu           sync.Mutex
 	filesIndexed int
@@ -121,22 +130,26 @@ func NewIndexer(cfg IndexerConfig) *Indexer {
 		}
 	}
 	return &Indexer{
-		store:           cfg.GraphStore,
-		registry:        cfg.ParserRegistry,
-		wcfg:            cfg.WatcherConfig,
-		matcher:         matcher,
-		repoRoots:       cfg.RepoRoots,
-		recordedRoots:   recorded,
-		nonGitRoots:     cfg.NonGitRoots,
-		verbose:         cfg.Verbose,
-		showProgress:    cfg.ShowProgress,
-		log:             logFn,
-		llmClient:       cfg.LLMClient,
-		autoSummarize:   cfg.AutoSummarize,
-		markTranscripts: cfg.MarkTranscripts,
-		postIndexHook:   cfg.PostIndexHook,
-		postChangeHook:  cfg.PostChangeHook,
-		changedFiles:    make(map[string]struct{}),
+		layerStore:        cfg.LayerStore,
+		layerConfigHash:   cfg.LayerConfigHash,
+		layerBranch:       cfg.LayerBranch,
+		beforeMainPublish: cfg.BeforeMainPublish,
+		store:             cfg.GraphStore,
+		registry:          cfg.ParserRegistry,
+		wcfg:              cfg.WatcherConfig,
+		matcher:           matcher,
+		repoRoots:         cfg.RepoRoots,
+		recordedRoots:     recorded,
+		nonGitRoots:       cfg.NonGitRoots,
+		verbose:           cfg.Verbose,
+		showProgress:      cfg.ShowProgress,
+		log:               logFn,
+		llmClient:         cfg.LLMClient,
+		autoSummarize:     cfg.AutoSummarize,
+		markTranscripts:   cfg.MarkTranscripts,
+		postIndexHook:     cfg.PostIndexHook,
+		postChangeHook:    cfg.PostChangeHook,
+		changedFiles:      make(map[string]struct{}),
 	}
 }
 

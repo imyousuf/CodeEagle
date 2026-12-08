@@ -74,3 +74,18 @@ func TestRejectReservedBranch(t *testing.T) {
 		t.Fatal("reserved branch accepted")
 	}
 }
+
+func TestIdentityNewlinePath(t *testing.T) {
+	dir := newRepo(t)
+	odd := filepath.Join(t.TempDir(), "repo\nwith newline")
+	if err := os.Rename(dir, odd); err != nil {
+		t.Fatal(err)
+	}
+	id, err := ResolveIdentity(odd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.Root != odd || id.CommonDir != filepath.Join(odd, ".git") || id.ViewID != "root" {
+		t.Fatalf("ambiguous identity: %+v", id)
+	}
+}

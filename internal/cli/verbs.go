@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -40,6 +39,7 @@ type verbs struct {
 	injected   *embedded.BranchStore
 	searcher   search.VectorSearcher
 	stamp      time.Time
+	viewKey    string
 	lib        *relations.Library
 	vs         *vectorstore.VectorStore
 	vsTried    bool
@@ -58,27 +58,6 @@ func (v *verbs) Close() {
 		v.vs = nil
 	}
 	v.lib = nil
-}
-
-// dbStamp is the newest modification time of any file in the database
-// directory: a write anywhere in it, flushed or not, moves it.
-// librarySnapshotFile is the library snapshot, in the configuration
-// directory beside the databases.
-const librarySnapshotFile = "library.snap"
-
-func (v *verbs) dbStamp() time.Time {
-	dir := v.cfg.ResolveDBPath(dbPath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return time.Time{}
-	}
-	var newest time.Time
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.ModTime().After(newest) {
-			newest = info.ModTime()
-		}
-	}
-	return newest
 }
 
 // begin opens the graph for one call and brings the library up to date with
@@ -125,12 +104,17 @@ func (v *verbs) begin(ctx context.Context) (*relations.Library, func(), error) {
 		}
 		store.Close()
 	}
-	if stamp := v.dbStamp(); v.lib == nil || stamp.After(v.stamp) {
+	viewKey, stamp, err := libraryViewKey(ctx, store, v.cfg.ResolveDBPath(dbPath))
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	if v.lib == nil || viewKey != v.viewKey || !stamp.Equal(v.stamp) {
 		roots := repoPaths(v.cfg)
 		resolve := func(p string) string { return indexer.ResolveAbsPath(p, roots) }
 		// A process that starts on an unchanged database reads the library
 		// from the snapshot the last one left, rather than every document.
-		snap := filepath.Join(v.cfg.ConfigDir, librarySnapshotFile)
+		snap := filepath.Join(v.cfg.ConfigDir, "library."+viewKey+".snap")
 		lib, ok := relations.LoadSnapshot(snap, stamp)
 		if ok {
 			lib.Resolve = resolve
@@ -145,6 +129,7 @@ func (v *verbs) begin(ctx context.Context) (*relations.Library, func(), error) {
 			}
 		}
 		v.lib, v.stamp = lib, stamp
+		v.viewKey = viewKey
 	}
 	v.store = store
 	v.lib.Store = store

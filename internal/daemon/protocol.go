@@ -13,6 +13,7 @@ type Request struct {
 	Operation    string          `json:"operation"`
 	RepositoryID string          `json:"repository_id,omitempty"`
 	ViewRoot     string          `json:"view_root,omitempty"`
+	Branch       string          `json:"branch,omitempty"`
 	Paths        []string        `json:"paths,omitempty"`
 	Generation   uint64          `json:"generation,omitempty"`
 	Revision     uint64          `json:"revision,omitempty"`
@@ -25,6 +26,8 @@ type Response struct {
 	SummaryStalenessP95Seconds float64         `json:"summary_staleness_p95_seconds,omitempty"`
 	Version                    int             `json:"version"`
 	View                       string          `json:"view,omitempty"`
+	Branch                     string          `json:"branch,omitempty"`
+	Publishing                 bool            `json:"publishing,omitempty"`
 	Generation                 uint64          `json:"generation"`
 	Revision                   uint64          `json:"revision,omitempty"`
 	CompletedRevision          uint64          `json:"completed_revision"`

@@ -73,6 +73,9 @@ func WithProgress() SyncOption {
 // warnFn receives non-fatal warnings (e.g., provider detection failures).
 // logFn receives progress messages.
 func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, verboseMode bool, logFn func(format string, args ...any), warnFn func(format string, args ...any), opts ...SyncOption) (syncErr error) {
+	if mixedLayerRoots(paths) {
+		return syncMixedRoots(cmdCtx, cfg, paths, full, verboseMode, logFn, warnFn, opts...)
+	}
 	var sopts syncOptions
 	for _, o := range opts {
 		o(&sopts)
@@ -105,6 +108,10 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		return err
 	}
 	defer store.Close()
+	layeredSync := layerSyncEnabled(paths)
+	if layeredSync {
+		store = store.PhysicalView(currentBranch, []string{currentBranch, embedded.MeetingScope, embedded.RelationScope})
+	}
 	// Share the existing queue handle across linker/enrichment stages. Direct
 	// sync otherwise opens and closes the same Badger DB several times; the
 	// daemon already holds this lease for its lifetime.
@@ -192,14 +199,17 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	// Capture parser evidence before any file replacement or deletion.
 	var linkChanges *linker.Changes
 	var indexGraph graph.Store = store
-	if primarySync {
+	if primarySync && !layeredSync {
 		linkChanges = linker.CaptureChanges(store)
 		indexGraph = linkChanges
 	}
 	cardChanges := summaries.Capture(indexGraph, paths)
+	if layeredSync {
+		cardChanges = summaries.Capture(layerCaptureStore{store}, paths)
+	}
 	indexGraph = cardChanges
 	// Create indexer.
-	idx := indexer.NewIndexer(indexer.IndexerConfig{
+	indexConfig := indexer.IndexerConfig{
 		// A document that is also a transcript is marked as one, so meeting
 		// indexing can find it later and additionally extract who spoke and
 		// what was agreed. It stays in the documents index either way.
@@ -212,7 +222,13 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		Verbose:         verboseMode,
 		ShowProgress:    sopts.showProgress,
 		Logger:          logFn,
-	})
+	}
+	if layeredSync {
+		if err := configureLayerSync(cmdCtx, cfg, store, cardChanges, &indexConfig); err != nil {
+			return err
+		}
+	}
+	idx := indexer.NewIndexer(indexConfig)
 
 	mode := "incremental"
 	if full {
@@ -261,7 +277,9 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		return err
 	}
 	var cardErr error
-	if full {
+	if layeredSync && !primarySync {
+		// Branch package cards come from the layer's parser artifacts.
+	} else if full {
 		cardErr = publishPackageCards(cmdCtx, cfg, store, paths, cardChanges.Old, false, "")
 	} else {
 		cardErr = publishPackageCards(cmdCtx, cfg, store, paths, cardChanges.Old, false, "", cardPaths, cardChanges.ImporterPaths(), cardChanges.StablePaths())
@@ -313,7 +331,7 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 
 	// Cleanup stale branches.
 	timer.Start("cleanup")
-	if len(cfg.Repositories) > 0 {
+	if len(cfg.Repositories) > 0 && !layeredSync {
 		statePath := cfg.ConfigDir + "/" + "sync.state"
 		state, err := indexer.LoadSyncState(statePath)
 		if err == nil {

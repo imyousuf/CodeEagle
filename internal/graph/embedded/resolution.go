@@ -128,6 +128,13 @@ func (r *resolutionView) SymbolsNamed(ctx context.Context, name string) ([]FileI
 }
 func (v *maskedView) resolvedEdges(ctx context.Context) (*daemonlayers.Edges, error) {
 	var key strings.Builder
+	if v.store.physical {
+		// A retired physical scope has no projected layer edges, even when
+		// an ordinary view of the same scope/generation has cached them.
+		key.WriteString("physical\x00")
+	} else {
+		key.WriteString("view\x00")
+	}
 	err := v.store.read(ctx, func(txn *badger.Txn) error {
 		for _, scope := range v.scopes {
 			g, err := readGeneration(txn, scope.name)

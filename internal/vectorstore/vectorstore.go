@@ -16,7 +16,6 @@ import (
 
 // The kit's types, under the names the rest of CodeEagle uses.
 type (
-	VectorStore     = kitvectorstore.Store
 	SearchResult    = kitvectorstore.SearchResult
 	VectorIndexMeta = kitvectorstore.VectorIndexMeta
 	ChunkEntry      = kitvectorstore.ChunkEntry
@@ -62,7 +61,7 @@ func open(graphDB graph.Store, embedder embedding.Provider, branch, idxPath, dbP
 	if readOnly {
 		opts = append(opts, kitvectorstore.WithReadOnly())
 	}
-	return kitvectorstore.New(graphDB, embedder, p, opts...), nil
+	return &VectorStore{Store: kitvectorstore.New(graphDB, embedder, p, opts...), persistence: p}, nil
 }
 
 // ReadNamespace resolves branch/worktree vectors against the fully materialized
