@@ -1,0 +1,213 @@
+package embedded
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+)
+
+// fileMutation is one already-validated key change. Keeping the plan lets us
+// retry an oversized transaction without re-reading a partially deleted file.
+type fileMutation struct {
+	key, value []byte
+	remove     bool
+}
+
+func (m fileMutation) apply(txn *badger.Txn) error {
+	if m.remove {
+		return txn.Delete(m.key)
+	}
+	return txn.Set(m.key, m.value)
+}
+
+// ReplaceFile replaces the write scope's file nodes, indexes and connected
+// edges. Like DeleteByFile, it removes incoming as well as outgoing edges.
+// Ordinary files publish atomically in one transaction. Only ErrTxnTooBig
+// triggers ordered chunk commits; oversized files can be partially visible
+// (or partially written on error), and their callers must serialize writes
+// and retry the whole file on failure. No fallback scope is modified.
+func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	txn := s.db.NewTransaction(true)
+	mutations, err := s.fileMutations(ctx, txn, path, nodes, edges)
+	if err != nil {
+		txn.Discard()
+		return err
+	}
+	for _, m := range mutations {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if err = m.apply(txn); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = txn.Commit()
+	}
+	txn.Discard()
+	if !errors.Is(err, badger.ErrTxnTooBig) {
+		return err
+	}
+	return s.commitFileChunks(ctx, mutations)
+}
+
+func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMutation) error {
+	txn := s.db.NewTransaction(true)
+	defer func() { txn.Discard() }()
+	pending := 0
+	for _, m := range mutations {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := m.apply(txn)
+		if errors.Is(err, badger.ErrTxnTooBig) && pending > 0 {
+			if err := txn.Commit(); err != nil {
+				return fmt.Errorf("commit file chunk: %w", err)
+			}
+			txn = s.db.NewTransaction(true)
+			pending = 0
+			err = m.apply(txn)
+		}
+		if err != nil {
+			return fmt.Errorf("write file chunk: %w", err)
+		}
+		pending++
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return txn.Commit()
+}
+
+func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path string, nodes []*graph.Node, edges []*graph.Edge) ([]fileMutation, error) {
+	b := s.writeBranch
+	var out []fileMutation
+	deleted := make(map[string]bool)
+	del := func(key []byte) {
+		if !deleted[string(key)] {
+			deleted[string(key)] = true
+			out = append(out, fileMutation{key: key, remove: true})
+		}
+	}
+	set := func(key, value []byte) { out = append(out, fileMutation{key: key, value: value}) }
+	nodeIndexes := func(n *graph.Node, visit func([]byte)) {
+		visit(indexTypeKey(b, n.Type, n.ID))
+		if n.FilePath != "" {
+			visit(indexFileKey(b, n.FilePath, n.ID))
+		}
+		if n.Package != "" {
+			visit(indexPkgKey(b, n.Package, n.ID))
+		}
+		if role := nodeArchRole(n); role != "" {
+			visit(indexRoleKey(b, role, n.ID))
+		}
+	}
+	edgeIndexes := func(e *graph.Edge, visit func([]byte)) {
+		visit(indexEdgeKey(b, e.SourceID, e.Type, e.ID))
+		visit(indexReverseEdgeKey(b, e.TargetID, e.Type, e.ID))
+	}
+	edgeIDs := make(map[string]bool)
+	ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxFile, b, path)))
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := getNodeInTxn(txn, b, id)
+		if err != nil {
+			return nil, err
+		}
+		if n.FilePath != path {
+			continue
+		}
+		nodeIndexes(n, del)
+		del(nodeKey(b, id))
+		for _, prefix := range []string{prefixIdxEdge, prefixIdxReverseEdge} {
+			es, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefix, b, id)))
+			if err != nil {
+				return nil, err
+			}
+			for _, eid := range es {
+				edgeIDs[eid] = true
+			}
+		}
+	}
+	for id := range edgeIDs {
+		e, err := getEdgeInTxn(txn, b, id)
+		if err != nil {
+			return nil, err
+		}
+		edgeIndexes(e, del)
+		del(edgeKey(b, id))
+	}
+	// Parsers may also emit shared package nodes. Overwriting one must clean
+	// its old indexes without deleting edges owned by other files.
+	for _, n := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if n == nil {
+			return nil, fmt.Errorf("replace file %s: nil node", path)
+		}
+		data, err := json.Marshal(n)
+		if err != nil {
+			return nil, fmt.Errorf("marshal node %s: %w", n.ID, err)
+		}
+		old, err := getNodeInTxn(txn, b, n.ID)
+		if err == nil {
+			nodeIndexes(old, del)
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
+			return nil, err
+		}
+		// Deletions must precede additions even if duplicate IDs occur in parse
+		// output; consolidate them below before applying the plan.
+		set(nodeKey(b, n.ID), data)
+		nodeIndexes(n, func(k []byte) { set(k, nil) })
+	}
+	for _, e := range edges {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if e == nil {
+			return nil, fmt.Errorf("replace file %s: nil edge", path)
+		}
+		data, err := json.Marshal(e)
+		if err != nil {
+			return nil, fmt.Errorf("marshal edge %s: %w", e.ID, err)
+		}
+		old, err := getEdgeInTxn(txn, b, e.ID)
+		if err == nil {
+			edgeIndexes(old, del)
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
+			return nil, err
+		}
+		set(edgeKey(b, e.ID), data)
+		edgeIndexes(e, func(k []byte) { set(k, nil) })
+	}
+	// Stable partition: all stale indexes are removed before new indexes are
+	// installed, including indexes shared by old and replacement records.
+	ordered := make([]fileMutation, 0, len(out))
+	for _, m := range out {
+		if m.remove {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range out {
+		if !m.remove {
+			ordered = append(ordered, m)
+		}
+	}
+	return ordered, nil
+}

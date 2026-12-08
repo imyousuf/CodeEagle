@@ -555,30 +555,8 @@ func getNodeFromBranches(txn *badger.Txn, branches []string, id string) (*graph.
 	return nil, fmt.Errorf("node %s not found in any branch", id)
 }
 
-func (s *BranchStore) DeleteByFile(_ context.Context, filePath string) error {
-	b := s.writeBranch
-	// Collect all node IDs for the file in the write branch, then delete in batches.
-	var nodeIDs []string
-	err := s.db.View(func(txn *badger.Txn) error {
-		ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxFile, b, filePath)))
-		if err != nil {
-			return err
-		}
-		nodeIDs = ids
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, id := range nodeIDs {
-		err := s.db.Update(func(txn *badger.Txn) error {
-			return deleteNodeInTxn(txn, b, id)
-		})
-		if err != nil {
-			return fmt.Errorf("delete node %s for file %s: %w", id, filePath, err)
-		}
-	}
-	return nil
+func (s *BranchStore) DeleteByFile(ctx context.Context, filePath string) error {
+	return s.ReplaceFile(ctx, filePath, nil, nil)
 }
 
 func (s *BranchStore) Stats(_ context.Context) (*graph.GraphStats, error) {

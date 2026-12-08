@@ -18,6 +18,13 @@ import (
 	"github.com/imyousuf/CodeEagle/pkg/llm"
 )
 
+// fileReplacer is an optional store capability. Keep it local until a kit
+// release needs this contract; stores implementing graph.Store alone retain
+// the per-node fallback.
+type fileReplacer interface {
+	ReplaceFile(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error
+}
+
 // IndexerConfig holds configuration for the Indexer.
 type IndexerConfig struct {
 	GraphStore     graph.Store
@@ -307,23 +314,27 @@ func (idx *Indexer) indexContent(ctx context.Context, filePath string, content [
 		}
 	}
 
-	// Delete old nodes for this file to support incremental updates.
-	if err := idx.store.DeleteByFile(ctx, relPath); err != nil {
-		return fmt.Errorf("delete old nodes for %s: %w", relPath, err)
-	}
-
-	// Add new nodes with UpdatedAt timestamp.
+	// Prepare timestamps before publishing the parsed file.
 	for _, node := range result.Nodes {
 		node.UpdatedAt = updatedAt
-		if err := idx.store.AddNode(ctx, node); err != nil {
-			return fmt.Errorf("add node %s: %w", node.ID, err)
-		}
 	}
-
-	// Add new edges.
-	for _, edge := range result.Edges {
-		if err := idx.store.AddEdge(ctx, edge); err != nil {
-			return fmt.Errorf("add edge %s: %w", edge.ID, err)
+	if replacer, ok := idx.store.(fileReplacer); ok {
+		if err := replacer.ReplaceFile(ctx, relPath, result.Nodes, result.Edges); err != nil {
+			return fmt.Errorf("replace file %s: %w", relPath, err)
+		}
+	} else {
+		if err := idx.store.DeleteByFile(ctx, relPath); err != nil {
+			return fmt.Errorf("delete old nodes for %s: %w", relPath, err)
+		}
+		for _, node := range result.Nodes {
+			if err := idx.store.AddNode(ctx, node); err != nil {
+				return fmt.Errorf("add node %s: %w", node.ID, err)
+			}
+		}
+		for _, edge := range result.Edges {
+			if err := idx.store.AddEdge(ctx, edge); err != nil {
+				return fmt.Errorf("add edge %s: %w", edge.ID, err)
+			}
 		}
 	}
 
