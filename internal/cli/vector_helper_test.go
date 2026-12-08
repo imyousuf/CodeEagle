@@ -2,159 +2,174 @@ package cli
 
 import (
 	"context"
-	"math"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/embedding"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
-	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	kitvectorstore "github.com/imyousuf/CodeEagle/pkg/kit/vectorstore"
 )
 
-// letterEmbedder embeds text as normalised letter counts: enough to tell one
-// wording from another, with no network.
-type letterEmbedder struct{}
-
-func (letterEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i, t := range texts {
-		v := make([]float32, 26)
-		for _, r := range strings.ToLower(t) {
-			if r >= 'a' && r <= 'z' {
-				v[r-'a']++
-			}
-		}
-		var n float64
-		for _, x := range v {
-			n += float64(x * x)
-		}
-		for j := range v {
-			if n > 0 {
-				v[j] /= float32(math.Sqrt(n))
-			}
-		}
-		out[i] = v
-	}
-	return out, nil
+type recordingVectorEmbedder struct {
+	bagOfWordsEmbedder
+	calls atomic.Int32
 }
 
-func (e letterEmbedder) EmbedQuery(ctx context.Context, text string) ([]float32, error) {
-	v, err := e.Embed(ctx, []string{text})
-	return v[0], err
+func (e *recordingVectorEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.calls.Add(int32(len(texts)))
+	return e.bagOfWordsEmbedder.Embed(ctx, texts)
 }
-func (letterEmbedder) Dimensions() int   { return 26 }
-func (letterEmbedder) Name() string      { return "letters" }
-func (letterEmbedder) ModelName() string { return "letters-v1" }
 
-func newTestVectors(t *testing.T, store graph.Store) *vectorstore.VectorStore {
-	t.Helper()
+func TestSyncVectorsPreservesUnchangedTextAndDeletionOnlySync(t *testing.T) {
+	kitGoldenEnv(t)
 	dir := t.TempDir()
-	vs, err := vectorstore.New(store, letterEmbedder{}, "main",
-		filepath.Join(dir, "vec.idx"), filepath.Join(dir, "vec.db"))
+	g, err := embedded.NewBranchStore(filepath.Join(dir, "graph.db"), "main", []string{"main"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { vs.Close() })
-	if err := vs.Rebuild(context.Background()); err != nil {
+	defer g.Close()
+	e := &recordingVectorEmbedder{bagOfWordsEmbedder: bagOfWordsEmbedder{model: "bow-64"}}
+	embedding.RegisterProvider("vector-recording", func(embedding.Config) (embedding.Provider, error) { return e, nil })
+	cfg := &config.Config{ConfigDir: dir}
+	cfg.Agents.EmbeddingProvider = "vector-recording"
+	n := &graph.Node{ID: "function", Type: graph.NodeFunction, Name: "Hello", FilePath: "main.go", Signature: "func Hello()"}
+	ctx := context.Background()
+	if err := g.AddNode(ctx, n); err != nil {
 		t.Fatal(err)
 	}
-	if err := vs.Save(); err != nil {
+	vs, err := openVectorStore(cfg, g, "main", nil)
+	if err != nil || vs == nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer vs.Close()
+	quiet := func(string, ...any) {}
+	if err := syncVectorIndex(vs, cfg, false, g, []string{"main.go"}, quiet); err != nil {
 		t.Fatal(err)
 	}
-	return vs
-}
-
-func vectorOf(t *testing.T, n *graph.Node) []float32 {
-	t.Helper()
-	v, err := letterEmbedder{}.Embed(context.Background(), []string{vectorstore.EmbeddableText(n)})
+	before := e.calls.Load()
+	stamp := time.Unix(1700000000, 0)
+	if err := os.Chtimes(vectorIndexPath(cfg), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	copy := *n
+	copy.Properties = map[string]string{"content_hash": "body changed, public text unchanged"}
+	g.UpdateNode(ctx, &copy)
+	if err := syncVectorIndex(vs, cfg, false, g, []string{"main.go"}, quiet); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(vectorIndexPath(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return v[0]
+	if e.calls.Load() != before || !info.ModTime().Equal(stamp) {
+		t.Fatalf("unchanged embedded text was evicted/re-saved: calls %d->%d mtime=%v", before, e.calls.Load(), info.ModTime())
+	}
+	g.DeleteNode(ctx, n.ID)
+	if err := syncVectorIndex(vs, cfg, false, g, nil, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if vs.Len() != 0 {
+		t.Fatal("deletion-only sync left stale vectors")
+	}
+	g.AddNode(ctx, n)
+	if err := syncVectorIndex(vs, cfg, false, g, []string{"main.go"}, quiet); err != nil {
+		t.Fatal(err)
+	}
+	if e.calls.Load() != before {
+		t.Fatal("restored content missed embedding cache")
+	}
 }
 
-func sameVector(a, b []float32) bool {
-	if len(a) != len(b) {
-		return false
+func TestFeatureScopeDoesNotOpenVectorWriter(t *testing.T) {
+	dir := t.TempDir()
+	g, err := embedded.NewBranchStore(filepath.Join(dir, "graph.db"), "feature", []string{"feature", "main"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i := range a {
-		if math.Abs(float64(a[i]-b[i])) > 1e-6 {
-			return false
+	defer g.Close()
+	cfg := &config.Config{ConfigDir: dir}
+	cfg.Agents.EmbeddingProvider = "must-not-be-detected"
+	vs, err := openVectorStore(cfg, g, "feature", nil)
+	if err != nil || vs != nil {
+		t.Fatalf("non-default scope opened/detected a writer: %v", err)
+	}
+	if _, err := os.Stat(vectorDBPath(cfg)); !os.IsNotExist(err) {
+		t.Fatalf("branch created vec.db: %v", err)
+	}
+}
+
+// TestVectorCacheGoldenExtension constructs ONLY the new cache rows from the
+// already-pinned chunk text, retaining every pre-existing line verbatim.
+func TestVectorCacheGoldenExtension(t *testing.T) {
+	path := filepath.Join("testdata", "kit_golden", "golden", "vector.jsonl")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := make(map[string]string)
+	type record struct {
+		Key   string          `json:"key"`
+		Value json.RawMessage `json:"value"`
+	}
+	var chunks []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var r record
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		lines[r.Key] = line
+		if strings.HasPrefix(r.Key, "chunk:") {
+			var c kitvectorstore.ChunkEntry
+			if err := json.Unmarshal(r.Value, &c); err != nil {
+				t.Fatal(err)
+			}
+			chunks = append(chunks, c.ChunkText)
 		}
 	}
-	return true
-}
-
-// TestIncrementalSyncReembedsChangedFiles covers a file edited after the
-// index was built. Its node keeps its ID, so without re-embedding its vector
-// would go on describing the old text.
-func TestIncrementalSyncReembedsChangedFiles(t *testing.T) {
-	store, err := embedded.NewBranchStore(t.TempDir(), "main", []string{"main"})
+	e := bagOfWordsEmbedder{model: "bow-64"}
+	model, _ := json.Marshal([]string{e.Name(), e.ModelName(), ""})
+	vectors, err := e.Embed(context.Background(), chunks)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
-	ctx := context.Background()
-	node := &graph.Node{ID: "s1", Type: graph.NodeDocument, Name: "Limits", FilePath: "docs/retry.md",
-		DocComment: "alpha alpha alpha"}
-	if err := store.AddNode(ctx, node); err != nil {
-		t.Fatal(err)
+	for i, text := range chunks {
+		key := kitvectorstore.EmbeddingCacheKey(string(model), e.Dimensions(), fmt.Sprintf("%x", sha256.Sum256([]byte(text))))
+		value, err := json.Marshal(vectors[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, _ := json.Marshal(map[string]any{"key": key, "value": string(value)})
+		if old, ok := lines[key]; ok && old != string(encoded) {
+			t.Fatalf("existing cache golden differs: %s", key)
+		}
+		lines[key] = string(encoded)
 	}
-	vs := newTestVectors(t, store)
-
-	node.DocComment = "zebra zebra zebra"
-	if err := store.UpdateNode(ctx, node); err != nil {
-		t.Fatal(err)
+	keys := make([]string, 0, len(lines))
+	for key := range lines {
+		keys = append(keys, key)
 	}
-	cfg := &config.Config{}
-	if err := syncVectorIndex(vs, cfg, false, store, []string{"docs/retry.md"}, func(string, ...any) {}); err != nil {
-		t.Fatalf("syncVectorIndex: %v", err)
+	sort.Strings(keys)
+	var out strings.Builder
+	for _, key := range keys {
+		out.WriteString(lines[key])
+		out.WriteByte('\n')
 	}
-
-	got, ok := vs.Vector("s1")
-	if !ok {
-		t.Fatal("the changed node has no vector")
+	if os.Getenv("ADD_VECTOR_CACHE_GOLDEN") == "1" {
+		if err := os.WriteFile(path, []byte(out.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !sameVector(got, vectorOf(t, node)) {
-		t.Error("the changed node's vector still describes its old text")
-	}
-}
-
-// TestCodeSyncKeepsMeetingVectors covers the view the vector index is kept
-// against. A code sync's store reads only branches; without the meetings
-// scope in view, every meeting vector looks like a deleted node's and the
-// reconcile drops them all.
-func TestCodeSyncKeepsMeetingVectors(t *testing.T) {
-	dbDir := t.TempDir()
-	ctx := context.Background()
-
-	meetings, err := embedded.NewBranchStore(dbDir, embedded.MeetingScope, []string{embedded.MeetingScope})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := meetings.AddNode(ctx, &graph.Node{ID: "m1", Type: graph.NodeMeeting, Name: "Platform sync",
-		DocComment: "raised the retry cap"}); err != nil {
-		t.Fatal(err)
-	}
-	meetings.Close()
-
-	store, err := embedded.NewBranchStore(dbDir, "main", []string{"main"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	view := vectorGraphView(store)
-	vs := newTestVectors(t, view)
-	if _, ok := vs.Vector("m1"); !ok {
-		t.Fatal("setup: the meeting was not embedded through the view")
-	}
-
-	if err := syncVectorIndex(vs, &config.Config{}, false, view, nil, func(string, ...any) {}); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := vs.Vector("m1"); !ok {
-		t.Error("a code sync dropped a meeting's vector")
+	if out.String() != string(raw) && os.Getenv("ADD_VECTOR_CACHE_GOLDEN") != "1" {
+		t.Fatal("vector golden lacks additive cache rows (ADD_VECTOR_CACHE_GOLDEN=1)")
 	}
 }

@@ -80,7 +80,11 @@ func TestReembeddingSurvivesASaveAndLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	for round := 2; round <= 4; round++ {
-		if err := vs.IndexNodes(ctx, spreadNodes(0, 150, fmt.Sprintf("v%d", round))); err != nil {
+		nodes := spreadNodes(0, 150, fmt.Sprintf("v%d", round))
+		for _, n := range nodes {
+			store.UpdateNode(ctx, n)
+		}
+		if err := vs.IndexNodes(ctx, nodes); err != nil {
 			t.Fatal(err)
 		}
 		if err := vs.Save(); err != nil {
@@ -89,7 +93,11 @@ func TestReembeddingSurvivesASaveAndLoad(t *testing.T) {
 		vs.Close()
 		vs = open()
 	}
-	if err := vs.IndexNodes(ctx, spreadNodes(0, 150, "v5")); err != nil {
+	nodes := spreadNodes(0, 150, "v5")
+	for _, n := range nodes {
+		store.UpdateNode(ctx, n)
+	}
+	if err := vs.IndexNodes(ctx, nodes); err != nil {
 		t.Fatal(err)
 	}
 	if n := vs.idx.Len(); n != 400 {

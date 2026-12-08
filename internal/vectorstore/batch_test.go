@@ -44,11 +44,15 @@ func (e *countingEmbedder) ModelName() string { return "counting-v1" }
 func (e *countingEmbedder) Dimensions() int   { return 3 }
 
 // newTestStore builds a store backed by the given embedder.
-func newTestStore(t *testing.T, embedder *countingEmbedder) *VectorStore {
+func newTestStore(t *testing.T, embedder *countingEmbedder, nodes ...*graph.Node) *VectorStore {
 	t.Helper()
 	dir := t.TempDir()
+	g := newMockGraphStore()
+	for _, n := range nodes {
+		g.AddNode(context.Background(), n)
+	}
 	vs, err := New(
-		newMockGraphStore(), embedder, "test",
+		g, embedder, "test",
 		filepath.Join(dir, "vec.idx"),
 		filepath.Join(dir, "vec.db"),
 	)
@@ -69,8 +73,6 @@ func TestIndexNodesBatches(t *testing.T) {
 	const nodeCount = 150
 
 	embedder := &countingEmbedder{}
-	vs := newTestStore(t, embedder)
-
 	nodes := make([]*graph.Node, 0, nodeCount)
 	for i := range nodeCount {
 		nodes = append(nodes, &graph.Node{
@@ -82,6 +84,7 @@ func TestIndexNodesBatches(t *testing.T) {
 		})
 	}
 
+	vs := newTestStore(t, embedder, nodes...)
 	if err := vs.IndexNodes(context.Background(), nodes); err != nil {
 		t.Fatalf("IndexNodes: %v", err)
 	}

@@ -53,13 +53,14 @@ var _ search.VectorSearcher = (*Store)(nil)
 // Store provides vector search over a graph using HNSW. It keeps vectors in
 // an index and chunk text and metadata in its Persistence.
 type Store struct {
-	mu       sync.RWMutex
-	idx      *hnsw.Graph[string] // in-memory HNSW, labels are "nodeID:chunkIdx"
-	p        Persistence         // nil once detached
-	graphDB  graph.Store         // the graph whose nodes are indexed
-	embedder embedding.Provider
-	opts     options
-	meta     *VectorIndexMeta
+	mu        sync.RWMutex
+	rebuildMu sync.Mutex          // serialize rebuilds without blocking readers during Embed
+	idx       *hnsw.Graph[string] // in-memory HNSW, labels are "nodeID:chunkIdx"
+	p         Persistence         // nil once detached
+	graphDB   graph.Store         // the graph whose nodes are indexed
+	embedder  embedding.Provider
+	opts      options
+	meta      *VectorIndexMeta
 	// progress, when set, is called as a rebuild advances. A long rebuild
 	// that prints nothing gives no way to tell slow from stuck.
 	progress func(done, total int)
@@ -71,7 +72,10 @@ type Store struct {
 	detachedKeys []string
 	// deleted counts the vectors removed from the graph since it was loaded
 	// or rebuilt; a graph with deletions is rebuilt before it is saved.
-	deleted int
+	deleted   int
+	dirty     bool
+	epoch     uint64
+	revisions map[string]uint64
 }
 
 // options is the caller's policy.
@@ -83,6 +87,7 @@ type options struct {
 	reembedWithoutHash func(*graph.Node) bool
 	namespace          string
 	chunk              ChunkConfig
+	readOnly           bool
 }
 
 // Option configures a Store.
@@ -117,6 +122,9 @@ func WithReembedWithoutHash(fn func(*graph.Node) bool) Option {
 func WithNamespace(ns string) Option {
 	return func(o *options) { o.namespace = ns }
 }
+
+// WithReadOnly prevents embedding, mutation and persistence writes.
+func WithReadOnly() Option { return func(o *options) { o.readOnly = true } }
 
 // WithChunkConfig sets how text is split into chunks.
 func WithChunkConfig(c ChunkConfig) Option {
@@ -154,11 +162,12 @@ func New(graphDB graph.Store, embedder embedding.Provider, p Persistence, opts .
 		o.embeddable[t] = true
 	}
 	return &Store{
-		idx:      newGraph(),
-		p:        p,
-		graphDB:  graphDB,
-		embedder: embedder,
-		opts:     o,
+		idx:       newGraph(),
+		p:         p,
+		graphDB:   graphDB,
+		embedder:  embedder,
+		opts:      o,
+		revisions: make(map[string]uint64),
 	}
 }
 
@@ -171,6 +180,8 @@ func (vs *Store) Embedder() embedding.Provider { return vs.embedder }
 
 // WithProgress reports how far a rebuild has got.
 func (vs *Store) WithProgress(fn func(done, total int)) *Store {
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
 	vs.progress = fn
 	return vs
 }
@@ -180,7 +191,12 @@ func (vs *Store) IsEmbeddable(t graph.NodeType) bool { return vs.opts.embeddable
 
 // Available returns true if vector search is usable.
 func (vs *Store) Available() bool {
-	return vs != nil && vs.embedder != nil && vs.idx != nil
+	if vs == nil {
+		return false
+	}
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	return vs.embedder != nil && vs.idx != nil
 }
 
 // Search performs a semantic search and returns the top-K results.
@@ -419,6 +435,9 @@ func (vs *Store) Staleness(ctx context.Context) (stale, missing int, err error) 
 // The graph store must read every scope whose nodes are in the index (the
 // branch, meetings, relations), or their vectors look stale and are dropped.
 func (vs *Store) Reconcile(ctx context.Context, limit int) (added, removed int, err error) {
+	if vs.opts.readOnly {
+		return 0, 0, ErrReadOnly
+	}
 	if vs.detached() {
 		return 0, 0, ErrDetached
 	}
@@ -445,6 +464,9 @@ func (vs *Store) Reconcile(ctx context.Context, limit int) (added, removed int, 
 // graph, such as the meetings scope alone: anything it cannot see would look
 // stale to it, so it must not judge staleness.
 func (vs *Store) EmbedMissing(ctx context.Context, limit int, types ...graph.NodeType) (int, error) {
+	if vs.opts.readOnly {
+		return 0, ErrReadOnly
+	}
 	if vs.detached() {
 		return 0, ErrDetached
 	}
@@ -523,51 +545,7 @@ func (vs *Store) gaps(ctx context.Context, types []graph.NodeType) (stale []stri
 
 // IndexNode indexes a single node's embeddable text.
 func (vs *Store) IndexNode(ctx context.Context, node *graph.Node) error {
-	if !vs.IsEmbeddable(node.Type) {
-		return nil
-	}
-
-	text := vs.opts.embedText(node)
-	if text == "" {
-		return nil
-	}
-	if vs.detached() {
-		return ErrDetached
-	}
-
-	vs.mu.Lock()
-	defer vs.mu.Unlock()
-
-	// Remove old vectors for this node.
-	vs.removeNodeVectors(node.ID)
-
-	// Chunk the text.
-	chunks := Chunk(text, vs.opts.chunk)
-
-	// Embed all chunks.
-	embeddings, err := vs.embedder.Embed(ctx, chunks)
-	if err != nil {
-		return fmt.Errorf("embed node %s: %w", node.ID, err)
-	}
-
-	// Store each chunk.
-	for i, vec := range embeddings {
-		key := chunkKey(node.ID, i)
-
-		// Add to HNSW.
-		vs.addLocked(key, vec)
-
-		// Store chunk text.
-		entry := ChunkEntry{
-			NodeID:     node.ID,
-			ChunkIndex: i,
-			ChunkText:  chunks[i],
-		}
-		if err := vs.p.PutChunk(key, entry); err != nil {
-			return fmt.Errorf("store chunk %s: %w", key, err)
-		}
-	}
-	return vs.putTextHashes(map[string]string{node.ID: textHash(text)})
+	return vs.IndexNodes(ctx, []*graph.Node{node})
 }
 
 // EmbedBatchSize is how many chunks are sent for embedding in one request.
@@ -602,89 +580,10 @@ func (vs *Store) changedText(n *graph.Node, stored, text string) bool {
 	return stored != textHash(text)
 }
 
-// pendingChunk is one chunk waiting to be embedded, and where it belongs.
-type pendingChunk struct {
-	nodeID string
-	index  int
-	text   string
-}
-
-// indexNodes embeds and stores nodes in batches, reporting progress if asked.
-func (vs *Store) indexNodes(
-	ctx context.Context, nodes []*graph.Node, progress func(done, total int),
-) error {
-	var batch []pendingChunk
-	indexed := 0
-	hashes := make(map[string]string)
-
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		texts := make([]string, len(batch))
-		for i, c := range batch {
-			texts[i] = c.text
-		}
-
-		// Outside the lock: this is the slow part.
-		embeddings, err := vs.embedder.Embed(ctx, texts)
-		if err != nil {
-			return fmt.Errorf("embed batch of %d: %w", len(texts), err)
-		}
-		if len(embeddings) != len(batch) {
-			return fmt.Errorf("embed returned %d vectors for %d chunks",
-				len(embeddings), len(batch))
-		}
-
-		vs.mu.Lock()
-		defer vs.mu.Unlock()
-		for i, c := range batch {
-			key := chunkKey(c.nodeID, c.index)
-			vs.addLocked(key, embeddings[i])
-			entry := ChunkEntry{NodeID: c.nodeID, ChunkIndex: c.index, ChunkText: c.text}
-			if err := vs.p.PutChunk(key, entry); err != nil {
-				return fmt.Errorf("store chunk %s: %w", key, err)
-			}
-		}
-		batch = batch[:0]
-		return nil
-	}
-
-	for _, node := range nodes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !vs.IsEmbeddable(node.Type) {
-			continue
-		}
-		text := vs.opts.embedText(node)
-		if text == "" {
-			continue
-		}
-
-		vs.mu.Lock()
-		vs.removeNodeVectors(node.ID)
-		vs.mu.Unlock()
-		hashes[node.ID] = textHash(text)
-
-		for i, chunk := range Chunk(text, vs.opts.chunk) {
-			batch = append(batch, pendingChunk{nodeID: node.ID, index: i, text: chunk})
-			if len(batch) >= EmbedBatchSize {
-				if err := flush(); err != nil {
-					return err
-				}
-			}
-		}
-
-		indexed++
-		if progress != nil {
-			progress(indexed, len(nodes))
-		}
-	}
-	if err := flush(); err != nil {
-		return err
-	}
-	return vs.putTextHashes(hashes)
+// indexNodes is shared by rebuild and targeted updates.
+func (vs *Store) indexNodes(ctx context.Context, nodes []*graph.Node, progress func(done, total int)) error {
+	_, err := vs.indexChanges(ctx, nodes, progress)
+	return err
 }
 
 // RemoveNode removes all vectors for a node.
@@ -694,17 +593,29 @@ func (vs *Store) RemoveNode(_ context.Context, nodeID string) error {
 	}
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
+	if err := vs.writableLocked(); err != nil {
+		return err
+	}
+	vs.revisions[nodeID]++
 	vs.removeNodeVectors(nodeID)
 	return nil
 }
 
 // Rebuild performs a full reindex from the graph store.
 func (vs *Store) Rebuild(ctx context.Context) error {
+	vs.rebuildMu.Lock()
+	defer vs.rebuildMu.Unlock()
+	if vs.opts.readOnly {
+		return ErrReadOnly
+	}
 	if vs.detached() {
 		return ErrDetached
 	}
 	vs.mu.Lock()
+	vs.epoch++
+	vs.dirty = true
 	vs.idx = newGraph()
+	sourceGraph, progress := vs.graphDB, vs.progress
 	vs.mu.Unlock()
 
 	// Record that a rebuild started, before the first deletion and durably,
@@ -718,21 +629,30 @@ func (vs *Store) Rebuild(ctx context.Context) error {
 
 	// Clear all chunk entries. A failure leaves chunks the rebuild then
 	// overwrites, so it is not a reason to stop.
-	_ = vs.p.Clear()
+	vs.mu.Lock()
+	if err := vs.writableLocked(); err != nil {
+		vs.mu.Unlock()
+		return err
+	}
+	err := vs.p.Clear()
+	vs.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	// Query every embeddable node first, so the work can be counted before
 	// it starts — a rebuild that prints one line and then nothing for an hour
 	// gives no way to tell slow from stuck.
 	var all []*graph.Node
 	for _, nodeType := range vs.opts.types {
-		nodes, err := vs.graphDB.QueryNodes(ctx, graph.NodeFilter{Type: nodeType})
+		nodes, err := sourceGraph.QueryNodes(ctx, graph.NodeFilter{Type: nodeType})
 		if err != nil {
 			return fmt.Errorf("query %s nodes: %w", nodeType, err)
 		}
 		all = append(all, nodes...)
 	}
 
-	if err := vs.indexNodes(ctx, all, vs.progress); err != nil {
+	if err := vs.indexNodes(ctx, all, progress); err != nil {
 		return err
 	}
 	nodeCount := len(all)
@@ -777,12 +697,15 @@ func (vs *Store) Rebuild(ctx context.Context) error {
 // the failure it guards against is the process not reaching its own cleanup.
 func (vs *Store) markRebuilding(active bool) error {
 	vs.mu.Lock()
+	defer vs.mu.Unlock()
+	if err := vs.writableLocked(); err != nil {
+		return err
+	}
 	if vs.meta == nil {
 		vs.meta = &VectorIndexMeta{CreatedAt: time.Now(), Version: 1}
 	}
 	vs.meta.Rebuilding = active
 	meta := *vs.meta
-	vs.mu.Unlock()
 	return vs.p.SaveMeta(vs.opts.namespace, &meta)
 }
 
@@ -825,6 +748,8 @@ func (vs *Store) Load() (bool, error) {
 		return false, fmt.Errorf("import vec.idx: %w", err)
 	}
 	vs.idx = g
+	vs.epoch++
+	vs.dirty = false
 
 	return true, nil
 }
@@ -835,6 +760,12 @@ func (vs *Store) Save() error {
 	defer vs.mu.Unlock()
 	if vs.p == nil {
 		return ErrDetached
+	}
+	if vs.opts.readOnly {
+		return ErrReadOnly
+	}
+	if !vs.dirty {
+		return nil
 	}
 
 	// A graph saved with links to deleted nodes loads with nil ones.
@@ -863,13 +794,19 @@ func (vs *Store) Save() error {
 		}
 	}
 
+	vs.dirty = false
 	return nil
 }
 
 // Close releases the persistence; a detached store has nothing to release.
 func (vs *Store) Close() error {
+	vs.mu.Lock()
+	defer vs.mu.Unlock()
 	if vs.p != nil {
-		return vs.p.Close()
+		err := vs.p.Close()
+		vs.p = nil
+		vs.epoch++
+		return err
 	}
 	return nil
 }
@@ -910,6 +847,7 @@ func (vs *Store) Detach() error {
 	}
 	err := vs.p.Close()
 	vs.p, vs.detachedKeys = nil, keys
+	vs.epoch++
 	return err
 }
 
@@ -919,6 +857,7 @@ func (vs *Store) UseGraph(g graph.Store) {
 	vs.mu.Lock()
 	defer vs.mu.Unlock()
 	vs.graphDB = g
+	vs.epoch++
 }
 
 // Meta returns the current index metadata (may be nil if not yet loaded/built).
@@ -1020,27 +959,23 @@ func parseChunkKey(key string) (nodeID string, chunkIdx int) {
 }
 
 func (vs *Store) removeNodeVectors(nodeID string) {
-	// Remove from HNSW — try chunk indices 0..99 (generous upper bound).
-	for i := range 100 {
-		key := chunkKey(nodeID, i)
-		if !vs.idx.Delete(key) {
-			break // no more chunks for this node
-		}
-		vs.deleted++
+	keys, err := vs.nodeKeysLocked(nodeID)
+	if err != nil || len(keys) == 0 {
+		return
 	}
-
-	// coder/hnsw v0.6.1 panics on the next Add once Delete has emptied the
-	// graph, which happens whenever the only node is re-embedded, or a
-	// reconcile drops every vector before adding new ones. An empty graph
-	// holds nothing worth keeping, so it is replaced with a fresh one.
+	for _, key := range keys {
+		if vs.idx.Delete(key) {
+			vs.deleted++
+		}
+	}
 	if vs.idx.Len() == 0 {
 		vs.idx = newGraph()
+		vs.deleted = 0
 	}
-
-	// Remove the node's chunks and text hash.
 	if vs.p != nil {
 		_ = vs.p.DeleteNode(nodeID)
 	}
+	vs.dirty = true
 }
 
 // newGraph returns an empty vector graph with the index's settings.

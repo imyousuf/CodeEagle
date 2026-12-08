@@ -6,8 +6,10 @@ package vectorstore
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/imyousuf/CodeEagle/internal/embedding"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	kitvectorstore "github.com/imyousuf/CodeEagle/pkg/kit/vectorstore"
 )
@@ -35,6 +37,9 @@ var (
 // Load. branch keys the index metadata; the chunks and vec.idx are shared by
 // every branch.
 func New(graphDB graph.Store, embedder embedding.Provider, branch, idxPath, dbPath string) (*VectorStore, error) {
+	if scoped, ok := graphDB.(*embedded.BranchStore); ok && scoped != nil && branch != "default" && scoped.WriteBranch() == branch && ReadNamespace(scoped, branch) != branch {
+		return nil, kitvectorstore.ErrReadOnly
+	}
 	return open(graphDB, embedder, branch, idxPath, dbPath, false)
 }
 
@@ -42,6 +47,9 @@ func New(graphDB graph.Store, embedder embedding.Provider, branch, idxPath, dbPa
 // from multiple processes. If the WAL needs recovery, it briefly opens in
 // write mode to repair, then re-opens as read-only.
 func NewReadOnly(graphDB graph.Store, embedder embedding.Provider, branch, idxPath, dbPath string) (*VectorStore, error) {
+	if scoped, ok := graphDB.(*embedded.BranchStore); ok {
+		branch = ReadNamespace(scoped, branch)
+	}
 	return open(graphDB, embedder, branch, idxPath, dbPath, true)
 }
 
@@ -50,7 +58,26 @@ func open(graphDB graph.Store, embedder embedding.Provider, branch, idxPath, dbP
 	if err != nil {
 		return nil, fmt.Errorf("open vector db: %w", err)
 	}
-	return kitvectorstore.New(graphDB, embedder, p, Options(branch)...), nil
+	opts := Options(branch)
+	if readOnly {
+		opts = append(opts, kitvectorstore.WithReadOnly())
+	}
+	return kitvectorstore.New(graphDB, embedder, p, opts...), nil
+}
+
+// ReadNamespace resolves branch/worktree vectors against the fully materialized
+// default code index. Shared scopes do not count as code fallback namespaces.
+func ReadNamespace(store *embedded.BranchStore, branch string) string {
+	if store == nil || branch == "default" {
+		return branch
+	}
+	namespace := branch
+	for _, scope := range store.ReadBranches() {
+		if scope != branch && !strings.HasPrefix(scope, "@") {
+			namespace = scope
+		}
+	}
+	return namespace
 }
 
 // Options is CodeEagle's policy for a kit vector store keyed by namespace.

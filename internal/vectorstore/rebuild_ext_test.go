@@ -41,7 +41,11 @@ func TestReembeddingSurvivesSaveAndLoadRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	for round := 2; round <= 4; round++ {
-		if err := vs.IndexNodes(ctx, versionedDocs(0, 150, fmt.Sprintf("v%d", round))); err != nil {
+		nodes := versionedDocs(0, 150, fmt.Sprintf("v%d", round))
+		for _, n := range nodes {
+			g.UpdateNode(ctx, n)
+		}
+		if err := vs.IndexNodes(ctx, nodes); err != nil {
 			t.Fatal(err)
 		}
 		mustSaveClose(t, vs)
@@ -49,7 +53,11 @@ func TestReembeddingSurvivesSaveAndLoadRounds(t *testing.T) {
 		assertCleanLayers(t, layers)
 		vs = reopen(t, g, emb, p)
 	}
-	if err := vs.IndexNodes(ctx, versionedDocs(0, 150, "v5")); err != nil {
+	nodes := versionedDocs(0, 150, "v5")
+	for _, n := range nodes {
+		g.UpdateNode(ctx, n)
+	}
+	if err := vs.IndexNodes(ctx, nodes); err != nil {
 		t.Fatal(err)
 	}
 	if n := vs.Len(); n != 400 {

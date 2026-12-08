@@ -14,6 +14,27 @@ import (
 // persistence (Store.Detach) and asked to change or save anything.
 var ErrDetached = errors.New("vectorstore: detached from its persistence")
 
+var ErrReadOnly = errors.New("vectorstore: read-only index")
+
+// EmbeddingCache is an optional, durable cache of provider outputs. model
+// includes provider/model/instruction identity; hash is SHA-256 of one chunk.
+// Missing entries return fs.ErrNotExist. Clear must retain this cache.
+type EmbeddingCache interface {
+	CachedEmbedding(model string, dimensions int, hash string) ([]float32, error)
+	CacheEmbedding(model string, dimensions int, hash string, vector []float32) error
+}
+
+// PointPersistence avoids scanning all hashes/chunks for an incremental update.
+type PointPersistence interface {
+	TextHash(nodeID string) (string, error)
+	NodeChunkKeys(nodeID string) ([]string, error)
+}
+
+// NodeReplacer publishes a complete node's chunks and hash together.
+type NodeReplacer interface {
+	ReplaceNode(nodeID string, chunks []ChunkEntry, hash string) error
+}
+
 // Persistence holds what a Store cannot rebuild from the graph: each chunk's
 // text, a hash of the text each node was embedded from, the index metadata,
 // and the vector index itself. Calls are serialised by the Store's lock.
@@ -58,16 +79,64 @@ type Persistence interface {
 // NewMemoryPersistence returns a Persistence held in memory, for tests and
 // for an index that is rebuilt rather than kept.
 func NewMemoryPersistence() Persistence {
-	return &memory{chunks: make(map[string]ChunkEntry), hashes: make(map[string]string), meta: make(map[string]VectorIndexMeta)}
+	return &memory{chunks: make(map[string]ChunkEntry), hashes: make(map[string]string), meta: make(map[string]VectorIndexMeta), embeddings: make(map[string][]float32)}
 }
 
 type memory struct {
-	mu     sync.Mutex
-	chunks map[string]ChunkEntry
-	hashes map[string]string
-	meta   map[string]VectorIndexMeta
-	index  []byte
-	saved  bool
+	mu         sync.Mutex
+	chunks     map[string]ChunkEntry
+	hashes     map[string]string
+	meta       map[string]VectorIndexMeta
+	index      []byte
+	saved      bool
+	embeddings map[string][]float32
+}
+
+func (m *memory) TextHash(id string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hashes[id], nil
+}
+func (m *memory) NodeChunkKeys(id string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var keys []string
+	for k := range m.chunks {
+		if strings.HasPrefix(k, id+":") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+func (m *memory) ReplaceNode(id string, chunks []ChunkEntry, hash string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.chunks {
+		if strings.HasPrefix(k, id+":") {
+			delete(m.chunks, k)
+		}
+	}
+	for _, c := range chunks {
+		m.chunks[chunkKey(id, c.ChunkIndex)] = c
+	}
+	m.hashes[id] = hash
+	return nil
+}
+func (m *memory) CachedEmbedding(model string, dims int, hash string) ([]float32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.embeddings[cacheKey(model, dims, hash)]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return append([]float32(nil), v...), nil
+}
+func (m *memory) CacheEmbedding(model string, dims int, hash string, v []float32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.embeddings[cacheKey(model, dims, hash)] = append([]float32(nil), v...)
+	return nil
 }
 
 func (m *memory) PutChunk(key string, e ChunkEntry) error {

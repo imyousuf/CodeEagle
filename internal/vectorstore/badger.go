@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -141,6 +142,96 @@ func (b *BadgerPersistence) PutTextHashes(hashes map[string]string) error {
 		}
 	}
 	return wb.Flush()
+}
+
+// TextHash and NodeChunkKeys keep changed-node updates independent of corpus size.
+func (b *BadgerPersistence) TextHash(id string) (string, error) {
+	var value string
+	err := b.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get([]byte(prefixText + id))
+		if err != nil {
+			return err
+		}
+		return item.Value(func(data []byte) error { value = string(data); return nil })
+	})
+	if err == badger.ErrKeyNotFound {
+		return "", nil
+	}
+	return value, err
+}
+func (b *BadgerPersistence) NodeChunkKeys(id string) ([]string, error) {
+	var keys []string
+	err := b.db.View(func(txn *badger.Txn) error {
+		prefix := []byte(prefixChunk + id + ":")
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.Valid(); it.Next() {
+			keys = append(keys, strings.TrimPrefix(string(it.Item().Key()), prefixChunk))
+		}
+		return nil
+	})
+	return keys, err
+}
+
+// ReplaceNode atomically publishes all chunks and the legacy text hash. Cache
+// keys are separate and survive both replacement and full-index Clear.
+func (b *BadgerPersistence) ReplaceNode(id string, chunks []ChunkEntry, hash string) error {
+	return b.db.Update(func(txn *badger.Txn) error {
+		prefix := []byte(prefixChunk + id + ":")
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		var keys [][]byte
+		for it.Seek(prefix); it.Valid(); it.Next() {
+			keys = append(keys, it.Item().KeyCopy(nil))
+		}
+		it.Close()
+		for _, key := range keys {
+			if err := txn.Delete(key); err != nil {
+				return err
+			}
+		}
+		for _, chunk := range chunks {
+			data, err := json.Marshal(chunk)
+			if err != nil {
+				return err
+			}
+			key := fmt.Sprintf("%s%s:%d", prefixChunk, id, chunk.ChunkIndex)
+			if err := txn.Set([]byte(key), data); err != nil {
+				return err
+			}
+		}
+		return txn.Set([]byte(prefixText+id), []byte(hash))
+	})
+}
+
+// Cache vectors are JSON float32 arrays under emb NUL model NUL dims NUL SHA256.
+func (b *BadgerPersistence) CachedEmbedding(model string, dims int, hash string) ([]float32, error) {
+	var vector []float32
+	err := b.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get([]byte(kitvectorstore.EmbeddingCacheKey(model, dims, hash)))
+		if err != nil {
+			return err
+		}
+		return item.Value(func(data []byte) error { return json.Unmarshal(data, &vector) })
+	})
+	if err == badger.ErrKeyNotFound {
+		return nil, fs.ErrNotExist
+	}
+	return vector, err
+}
+func (b *BadgerPersistence) CacheEmbedding(model string, dims int, hash string, vector []float32) error {
+	data, err := json.Marshal(vector)
+	if err != nil {
+		return err
+	}
+	return b.db.Update(func(txn *badger.Txn) error {
+		return txn.Set([]byte(kitvectorstore.EmbeddingCacheKey(model, dims, hash)), data)
+	})
 }
 
 // TextHashes reads every recorded text hash, by node ID.
