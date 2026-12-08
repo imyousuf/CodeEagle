@@ -247,7 +247,7 @@ func GetCurrentBranch(repoPath string) (string, error) {
 
 // ListLocalBranches returns all local branch names in the repository.
 func ListLocalBranches(repoPath string) ([]string, error) {
-	output, err := runGit(repoPath, "branch", "--format=%(refname:short)")
+	output, err := runGit(repoPath, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
 	if err != nil {
 		return nil, fmt.Errorf("list local branches: %w", err)
 	}

@@ -23,7 +23,10 @@ func OpenReadOnly(cfg *config.Config, repoPaths []string, dbPathOverride string)
 		return nil, "", fmt.Errorf("graph database not found at %s; run 'codeeagle sync' first to build the index", resolvedDBPath)
 	}
 
-	currentBranch, readBranches := gitutil.BuildReadBranches(repoPaths)
+	currentBranch, readBranches, err := gitutil.ResolveReadBranches(repoPaths)
+	if err != nil {
+		return nil, "", err
+	}
 	store, err := NewReadOnlyBranchStore(resolvedDBPath, currentBranch, readBranches)
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store (read-only): %w", err)
@@ -42,7 +45,10 @@ func OpenReadWrite(cfg *config.Config, repoPaths []string, dbPathOverride string
 		return nil, "", fmt.Errorf("no graph database path; run 'codeeagle init' or use --db-path")
 	}
 
-	currentBranch, readBranches := gitutil.BuildReadBranches(repoPaths)
+	currentBranch, readBranches, err := gitutil.ResolveReadBranches(repoPaths)
+	if err != nil {
+		return nil, "", err
+	}
 	store, err := NewBranchStore(resolvedDBPath, currentBranch, readBranches)
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store: %w", err)

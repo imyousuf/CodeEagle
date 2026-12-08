@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/transcript"
 	"github.com/imyousuf/CodeEagle/internal/watcher"
@@ -66,6 +67,7 @@ type Indexer struct {
 	wcfg            *watcher.WatcherConfig
 	matcher         *watcher.GitIgnoreMatcher
 	repoRoots       []string
+	recordedRoots   []string        // stable main-checkout roots paired with read roots
 	nonGitRoots     map[string]bool // non-git repo roots needing basename prefix
 	verbose         bool
 	showProgress    bool
@@ -109,12 +111,21 @@ func NewIndexer(cfg IndexerConfig) *Indexer {
 		}
 	}
 
+	recorded := append([]string(nil), cfg.RepoRoots...)
+	for i, root := range cfg.RepoRoots {
+		if _, err := gitutil.ResolveIdentity(root); err == nil {
+			if main, err := gitutil.MainWorktreeRoot(root); err == nil {
+				recorded[i] = main
+			}
+		}
+	}
 	return &Indexer{
 		store:           cfg.GraphStore,
 		registry:        cfg.ParserRegistry,
 		wcfg:            cfg.WatcherConfig,
 		matcher:         matcher,
 		repoRoots:       cfg.RepoRoots,
+		recordedRoots:   recorded,
 		nonGitRoots:     cfg.NonGitRoots,
 		verbose:         cfg.Verbose,
 		showProgress:    cfg.ShowProgress,
@@ -157,7 +168,20 @@ func (idx *Indexer) ChangedFiles() []string {
 // ensure unique identity across directories.
 // If no repo root matches, the path is returned as-is.
 func (idx *Indexer) toRelativePath(absPath string) string {
-	return GraphPath(idx.repoRoots, idx.nonGitRoots, absPath)
+	for i, root := range idx.repoRoots {
+		rel, err := filepath.Rel(root, absPath)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if idx.nonGitRoots[root] || len(idx.repoRoots) > 1 {
+				recorded := root
+				if i < len(idx.recordedRoots) {
+					recorded = idx.recordedRoots[i]
+				}
+				return filepath.Join(filepath.Base(recorded), rel)
+			}
+			return rel
+		}
+	}
+	return absPath
 }
 
 // GraphPath returns the path a file at absPath is recorded under in the graph,
@@ -459,7 +483,7 @@ func (idx *Indexer) IndexDirectory(ctx context.Context, dirPath string) error {
 
 	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil // skip inaccessible entries
+			return err
 		}
 
 		// Check context cancellation.
@@ -628,11 +652,19 @@ func (idx *Indexer) Stats() IndexStats {
 		FilesIndexed:  idx.filesIndexed,
 		LastIndexTime: idx.lastIndex,
 		Errors:        make([]string, len(idx.errors)),
+		// Exact totals require a graph scan; -1 explicitly means unavailable.
+		NodesTotal: -1,
+		EdgesTotal: -1,
 	}
 	copy(stats.Errors, idx.errors)
 	idx.mu.Unlock()
 
-	// Get graph stats.
+	return stats
+}
+
+// FullStats adds exact graph totals for explicit diagnostics, off the sync path.
+func (idx *Indexer) FullStats() IndexStats {
+	stats := idx.Stats()
 	ctx := context.Background()
 	if gs, err := idx.store.Stats(ctx); err == nil {
 		stats.NodesTotal = gs.NodeCount

@@ -17,7 +17,6 @@ Enable the gates in these activities, preserving the expected results:
 
 | Activity | Tests |
 | --- | --- |
-| p1-identity | Detached identity and repeated sync/cleanup |
 | p3-mask | Changed functions/files in branch, attached, detached and dirty views; multi-scope filters |
 | p3-edges | Dropped calls in all four views |
 | p3-advance | Main deletes a symbol and branch keeps the symbol and its incoming call |
@@ -25,7 +24,8 @@ Enable the gates in these activities, preserving the expected results:
 The later gates include their earlier identity/layer prerequisites. Each gated
 scenario was run without its skip during p0 and failed on the existing code.
 Main repeat-sync, branch additions, scope precedence/fallback, edge fallback and
-prefix limits run today.
+prefix limits run today. Detached identity and repeated sync/cleanup were
+enabled by p1-identity.
 
 When p2-search introduces find_symbol and refs, extend the centralized
 assertView read adapter with those public tools: find_symbol must return the

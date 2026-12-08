@@ -273,8 +273,14 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	// Print stats.
 	timer.Start("stats")
 	stats := idx.Stats()
-	logFn("Sync complete: %d files indexed, %d nodes, %d edges",
-		stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal)
+	// Totals need a scan of the whole graph, so the sync no longer counts
+	// them; `codeeagle status` reports them.
+	if stats.NodesTotal >= 0 && stats.EdgesTotal >= 0 {
+		logFn("Sync complete: %d files indexed, %d nodes, %d edges",
+			stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal)
+	} else {
+		logFn("Sync complete: %d files indexed", stats.FilesIndexed)
+	}
 	if len(stats.Errors) > 0 {
 		logFn("  Errors: %d", len(stats.Errors))
 	}

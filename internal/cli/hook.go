@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/spf13/cobra"
 )
 
@@ -143,8 +144,12 @@ func findGitDir() (string, error) {
 	}
 	for {
 		candidate := filepath.Join(dir, ".git")
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return candidate, nil
+		if _, err := os.Stat(candidate); err == nil {
+			common, err := gitutil.CommonGitDir(dir)
+			if err != nil {
+				return "", err
+			}
+			return common, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

@@ -392,7 +392,6 @@ func TestChangedViews(t *testing.T) {
 }
 
 func TestDetachedIdentitySurvivesRepeatedSync(t *testing.T) {
-	t.Skip("enabled by p1-identity")
 	f := newFixture(t)
 	f.sync(t, f.repo.Dir)
 	dir, err := f.repo.Worktree(context.Background(), "detached", "main", true)

@@ -4,6 +4,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -663,6 +664,17 @@ func load(deferSecrets bool) (*Config, error) {
 		}
 	}
 
+	// A configured repository can be read from any of its linked checkouts.
+	// Match common-directory identity, never a coincidentally equal basename.
+	if cwd, err := os.Getwd(); err == nil {
+		if active, err := gitutil.ResolveIdentity(cwd); err == nil {
+			for i, repo := range cfg.Repositories {
+				if configured, err := gitutil.ResolveIdentity(repo.Path); err == nil && configured.CommonDir == active.CommonDir {
+					cfg.Repositories[i].Path = active.Root
+				}
+			}
+		}
+	}
 	return &cfg, nil
 }
 
