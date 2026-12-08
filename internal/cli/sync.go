@@ -18,7 +18,6 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
-	"github.com/imyousuf/CodeEagle/pkg/llm"
 
 	// Register LLM and embedding providers so their init() functions run.
 	"github.com/imyousuf/CodeEagle/internal/docs"
@@ -63,7 +62,7 @@ func WithProgress() SyncOption {
 	return func(o *syncOptions) { o.showProgress = true }
 }
 
-// RunSync performs the full sync pipeline: auto-import, parse, index, summarize,
+// RunSync performs the full sync pipeline: auto-import, parse, index, queue summaries,
 // link, vector-index, cleanup, and stats. It is called by both the CLI command
 // and the desktop app's sync handler.
 //
@@ -171,18 +170,6 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		Includes:        cfg.RepositoryIncludes(),
 	}
 
-	// Create LLM client if auto-summarize or auto-link is enabled.
-	var llmClient llm.Client
-	if cfg.Agents.AutoSummarize || cfg.Agents.AutoLink {
-		c, err := createLLMClient(cfg)
-		if err != nil {
-			warnFn("Warning: LLM client creation failed: %v", err)
-		} else {
-			llmClient = c
-			defer llmClient.Close()
-		}
-	}
-
 	// Determine non-git roots for basename-prefixed paths.
 	nonGitRoots := make(map[string]bool)
 	for _, p := range paths {
@@ -205,8 +192,6 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		Verbose:         verboseMode,
 		ShowProgress:    sopts.showProgress,
 		Logger:          logFn,
-		LLMClient:       llmClient,
-		AutoSummarize:   cfg.Agents.AutoSummarize,
 	})
 
 	mode := "incremental"
@@ -221,30 +206,26 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		return fmt.Errorf("sync: %w", err)
 	}
 
-	// Run LLM summarization if enabled, but only when files actually changed.
+	// Automatic generative work is persisted for explicit commands, never run
+	// while the code index is being refreshed.
 	timer.Start("summarize")
-	if idx.HasChanges() {
-		idx.RunSummarization(cmdCtx)
-	} else if verboseMode {
-		logFn("No files changed, skipping LLM summarization.")
-	}
 
 	// Run cross-service linker on full sync or when files changed.
 	timer.Start("linker")
 	if idx.HasChanges() || full {
-		var linkerLLM llm.Client
-		if cfg.Agents.AutoLink {
-			linkerLLM = llmClient
-		}
-		lnk := linker.NewLinker(store, linkerLLM, logFn, verboseMode)
+		lnk := linker.NewLinker(store, nil, logFn, verboseMode)
 		if err := lnk.RunAll(cmdCtx); err != nil {
 			warnFn("Warning: linker failed: %v", err)
 		}
 	}
 
 	// Queue-based enrichment for documents/images not yet processed.
+	timer.Start("summarize")
+	if err := queueModelWork(cmdCtx, cfg, store, paths); err != nil {
+		warnFn("Warning: queue model enrichment: %v", err)
+	}
 	timer.Start("enrichment")
-	if idx.HasChanges() || full {
+	if (idx.HasChanges() || full) && defaultModelScope(paths, store.WriteBranch()) {
 		if qErr := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); qErr != nil {
 			warnFn("Warning: queue enrichment: %v", qErr)
 		}
@@ -382,8 +363,9 @@ func ctx(cmd *cobra.Command) context.Context {
 	return context.Background()
 }
 
-// runQueueEnrichment opens the queue store, populates it with unprocessed documents,
-// and runs the worker pool to process them.
+// runQueueEnrichment populates document/image jobs. By default model work is
+// deferred; a nil provider retains legacy model-free bookkeeping. An explicit
+// process flag selects execution (queue run) or queue-only behavior (watch).
 func runQueueEnrichment(
 	ctx context.Context,
 	cfg *config.Config,
@@ -392,6 +374,7 @@ func runQueueEnrichment(
 	docsCache *docs.Cache,
 	logFn func(format string, args ...any),
 	warnFn func(format string, args ...any),
+	process ...bool,
 ) error {
 	queuePath := cfg.ConfigDir + "/queue.db"
 	qs, err := queue.Open(queuePath)
@@ -413,8 +396,20 @@ func runQueueEnrichment(
 		return fmt.Errorf("populate queue: %w", err)
 	}
 
-	pending := qs.PendingCount()
+	pending := 0
+	for _, kind := range []queue.JobType{queue.JobDocExtract, queue.JobImageDescribe} {
+		n, _, _ := qs.CountByType(kind)
+		pending += n
+	}
 	if pending == 0 {
+		return nil
+	}
+	deferWork := docsProvider != nil
+	if len(process) > 0 {
+		deferWork = !process[0]
+	}
+	if deferWork {
+		logFn("[queue] %d document/image jobs pending; run 'codeeagle queue run' to enrich", pending)
 		return nil
 	}
 
@@ -470,10 +465,18 @@ func runQueueEnrichment(
 	pool.Run(ctx)
 	close(progressDone)
 
-	stats, _ := qs.Stats()
-	logFn("[queue] Enrichment complete: %d done, %d failed, %d skipped", stats.Done, stats.Failed, stats.Skipped)
+	stats, err := qs.Stats()
+	if err != nil {
+		return err
+	}
+	done, failed := 0, 0
+	for _, kind := range []queue.JobType{queue.JobDocExtract, queue.JobImageDescribe} {
+		done += stats.ByType[kind].Done
+		failed += stats.ByType[kind].Failed
+	}
+	logFn("[queue] Enrichment complete: %d done, %d failed, %d skipped", done, failed, stats.Skipped)
 
-	if err := qs.PurgeCompleted(); err != nil {
+	if err := qs.PurgeCompletedTypes(queue.JobDocExtract, queue.JobImageDescribe); err != nil {
 		warnFn("Warning: queue purge completed: %v", err)
 	}
 	if err := qs.PurgeFailed(); err != nil {
@@ -515,6 +518,9 @@ func populateQueue(
 			continue
 		}
 		kind := node.Properties["kind"]
+		if kind == "section" {
+			continue
+		}
 		g, ok := groups[hash]
 		if !ok {
 			g = &hashGroup{contentHash: hash, kind: kind}

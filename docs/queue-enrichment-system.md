@@ -2,6 +2,32 @@
 
 ## Overview
 
+**Current Phase 1 execution boundary:** sync/watch parse and publish without
+generative calls. Generic-parser topic/image calls now live in the existing
+`doc-extract` / `image-describe` handlers. With a docs provider configured,
+sync only queues those jobs; `codeeagle queue run` processes them on demand on
+the default branch. Without a docs provider, the existing model-free queue
+bookkeeping/output remains available. `auto_summarize` and `auto_link` enqueue
+`service-summary` and `llm-link` jobs on the default branch; `codeeagle summarize`
+and `codeeagle link --llm` consume their respective jobs. Plain `link` performs
+deterministic linking only. Non-git projects use the `default` scope; feature
+branches/detached checkouts do not enqueue or run generative enrichment.
+
+The document/image worker scans only its own two job types so it neither
+consumes model jobs without handlers nor waits forever for them. Summary/link
+completion records are retained by document/image processing for deduplication.
+Jobs carry a scope and optional package. New model-job dedup inputs include type,
+scope, package, model and input digest (NUL-delimited before hashing), using the
+existing queue key families. Delayed document/image results only update graph
+nodes with the job's content hash; stale file bytes are not sent to a model.
+
+There is no automatic background model runner yet. On-demand service summaries
+reuse exact input/model/prompt digests and support `--force`; package cards,
+surface-delta thresholds, budgets and daemon refresh scheduling are later work.
+The broader face/checkpoint design below is a future specification, not an
+instruction to run generative jobs inline during sync. Embeddings and opt-in
+Jev-gated relations remain unchanged in this phase.
+
 This spec defines a persistent, auto-throttled work queue that handles all computationally expensive enrichment during sync: document topic extraction, image LLM descriptions, face detection, face clustering, and KNN classification. It replaces the current single-threaded inline processing with a phased, resumable pipeline.
 
 **Related spec**: [face-recognition-v2.md](face-recognition-v2.md) defines the Person domain model, KNN classifier, progressive chronological learning, and Faces review UI. This spec defines the **execution engine** that powers the face recognition pipeline described there.
@@ -344,8 +370,8 @@ RunSync(ctx, cfg, repoPaths, full, logFn, warnFn)
   │   ├─ Auto-import from .CodeEagle.conf
   │   ├─ Build parser registry (15 language parsers)
   │   ├─ Run indexer.SyncFiles() — parse changed files → graph
-  │   ├─ Run LLM summarization (if enabled + files changed)
-  │   ├─ Run cross-service linker (if files changed)
+  │   ├─ Queue service summaries / LLM linking when enabled on the default branch
+  │   ├─ Run deterministic cross-service linker (if files changed)
   │   └─ Emit: sync:phase "Code & docs complete"
   │
   ├─ Phase 2: Queue Population (fast, I/O only)
@@ -360,7 +386,7 @@ RunSync(ctx, cfg, repoPaths, full, logFn, warnFn)
   │   │   └─ Enqueue face-detect jobs (priority 30, if faces enabled)
   │   └─ Emit: sync:phase "Queued N jobs (M unique images)"
   │
-  ├─ Phase 3: Queue Processing (auto-throttled workers)
+  ├─ Phase 3: Deferred Queue Processing (codeeagle queue run, on demand)
   │   ├─ Start worker pool with throttler
   │   ├─ Process doc-extract jobs first (priority 10)
   │   ├─ Process image-describe jobs (priority 20)

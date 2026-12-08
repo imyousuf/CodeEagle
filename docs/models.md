@@ -11,9 +11,20 @@ Last reviewed: 2026-09-20.
 
 ## At a glance
 
+Service summaries and LLM-assisted linking run only on demand on the default
+branch: `codeeagle summarize [--package P] [--force]` and `codeeagle link --llm`.
+`auto_summarize` / `auto_link` queue work after default-branch sync/watch instead
+of making chat calls. Plain `codeeagle link` uses deterministic analysis.
+Document topics and image descriptions run through `codeeagle queue run`;
+parsing uses raw content and cached enrichment, never a model call. These
+commands also accept non-git projects' `default` scope. Feature branches and
+detached HEADs cannot run generative enrichment. Embeddings and opt-in relations
+keep their current execution paths in this phase.
+
 | Job | Provider | Default model | Set in |
 |---|---|---|---|
 | Agents (plan, design, review, ask) | `claude-cli` | whatever `claude` resolves | `internal/config/config.go` |
+| On-demand service summaries / LLM linking | `agents.llm_provider` | `agents.model` | `internal/cli/summarize.go`, `internal/cli/link.go` |
 | Agents, direct API | `anthropic` | `claude-sonnet-5` | `internal/llm/anthropic.go` |
 | Agents, on GCP | `vertex-ai` | `gemini-3.8-flash` | `internal/llm/vertexai.go` |
 | Meeting enrichment | `baseten` | `deepseek-ai/DeepSeek-V4.1-Flash` | `internal/config/config.go` |

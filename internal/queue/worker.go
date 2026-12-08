@@ -32,7 +32,8 @@ type WorkerPool struct {
 	running bool
 	// done closes when Run returns, so Stop can wait for the dispatch loop
 	// itself and not merely for the jobs it started.
-	done chan struct{}
+	done  chan struct{}
+	types []JobType
 }
 
 // NewWorkerPool creates a new worker pool.
@@ -46,6 +47,7 @@ func NewWorkerPool(queue *Store, throttler *Throttler, emit EventEmitter) *Worke
 		emit:      emit,
 		throttler: throttler,
 		done:      make(chan struct{}),
+		types:     []JobType{JobDocExtract, JobImageDescribe},
 	}
 }
 
@@ -81,7 +83,7 @@ func (wp *WorkerPool) Run(ctx context.Context) {
 		}
 
 		// Dequeue work.
-		jobs, err := wp.queue.Dequeue(target - active)
+		jobs, err := wp.queue.DequeueMatching(target-active, wp.types, nil)
 		if err != nil || len(jobs) == 0 {
 			// Shutdown can land between the check at the top of the loop and
 			// here, and whoever stops the pool usually closes the store right
@@ -92,7 +94,12 @@ func (wp *WorkerPool) Run(ctx context.Context) {
 				return
 			}
 			// Check if we're done: no pending jobs and no active workers.
-			if wp.queue.PendingCount() == 0 && wp.activeCount.Load() == 0 {
+			pending := 0
+			for _, kind := range wp.types {
+				n, _, _ := wp.queue.CountByType(kind)
+				pending += n
+			}
+			if pending == 0 && wp.activeCount.Load() == 0 {
 				wp.wg.Wait()
 				return
 			}

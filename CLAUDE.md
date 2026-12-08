@@ -33,7 +33,7 @@ Build and maintain a rich knowledge graph that captures:
   runs of paragraphs. The file's own node keeps its summary, for search
 - Chat logs (assistant histories and sessions, ChatGPT, Slack and Teams
   exports, conversations pasted into text or a PDF), sectioned by day
-- Images: PNG, JPG, GIF, WebP, BMP, TIFF (LLM-described when provider available)
+- Images: PNG, JPG, GIF, WebP, BMP, TIFF (descriptions queued; run `queue run` when a provider is available)
 - Inline doc comments (godoc, JSDoc, Python docstrings)
 - Architecture diagrams (reference/link tracking)
 - CLAUDE.md and similar development guideline files
@@ -108,6 +108,9 @@ codeeagle init [--interactive|-i]       # Initialize project config
 codeeagle config                        # View current configuration
 codeeagle config edit                    # Edit configuration interactively
 codeeagle sync [--full]                 # Sync knowledge graph (incremental or full)
+codeeagle summarize [--package P] [--force] # On-demand service summaries, default branch only
+codeeagle link [--llm]                  # Deterministic links; --llm opts into default-branch model work
+codeeagle queue run                    # Process queued document/image models on the default branch
 codeeagle watch                         # Start watching and building/updating the knowledge graph
 codeeagle worker [--once|--list]        # Watch every registered project and sync the one that changed
 codeeagle worker --project NAME         # ...limited to one project
@@ -619,7 +622,8 @@ graph:
 agents:
   llm_provider: claude-cli  # claude-cli, anthropic, vertex-ai, baseten, ollama
   model: sonnet             # see docs/models.md for every identifier
-  auto_link: true           # LLM-assisted cross-service edge detection
+  auto_link: true           # queue LLM linking after default-branch sync/watch; run link --llm
+  auto_summarize: false     # queue service summaries; run summarize on demand
   # api_key: $(keyring get anthropic.com you@example.com)
   #                          # any provider; expanded like any other value.
   #                          # ANTHROPIC_API_KEY is still read when unset.
@@ -711,7 +715,7 @@ codeeagle/
 │   │   ├── shell/          # Shell parser (tree-sitter bash)
 │   │   ├── terraform/      # Terraform parser (tree-sitter HCL)
 │   │   ├── yaml/           # YAML parser (GHA, Ansible, generic)
-│   │   ├── generic/        # Generic fallback parser for non-code files: summaries, topics, images, directories,
+│   │   ├── generic/        # Generic fallback: raw text, image metadata, cached enrichment, directories,
 │   │   │                   #   section nodes over pkg/kit/extract; the poppler PDF reader (-tags poppler)
 │   │   └── manifest/       # Manifest parser (go.mod, package.json, pyproject.toml, requirements.txt)
 │   ├── faces/              # Face detection & recognition (OpenCV DNN, Caffe SSD + ONNX SFace, agglomerative clustering, KNN classification)
@@ -774,6 +778,25 @@ codeeagle/
 - **Testing:** stdlib `testing` + testify
 
 ## Development Guidelines
+
+### Generative enrichment and the code path
+
+Sync and watch never construct an agents LLM client or call generative models
+for service summaries, LLM linking, topics, or image descriptions. Generic
+parsing publishes raw text/sections and image metadata immediately, replaying
+completed enrichment from the content-hash cache when available. On the default
+branch, `auto_summarize` and `auto_link` persist `service-summary` and `llm-link`
+jobs; they do not execute them. Feature branches and detached checkouts do not
+enqueue or run these models. Non-git projects use their `default` scope.
+
+Until the daemon exists, run `summarize [--package P] [--force]`, `link --llm`,
+and `queue run` explicitly on the default branch. Plain `link` is deterministic.
+Summaries reuse an exact input digest/model/prompt version; `--force` refreshes
+them. Pattern/architecture summaries are no longer part of automatic or service
+summarization. The future package-card/surface-delta/debounce lane is not yet
+implemented. Vector embeddings and opt-in, Jev-key-gated relations retain their
+existing execution paths in this phase. A sync without a docs provider may
+complete model-free queue bookkeeping, preserving existing CLI output.
 
 ### Build & Test
 ```bash

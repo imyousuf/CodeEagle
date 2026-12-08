@@ -34,9 +34,10 @@ type IndexerConfig struct {
 	NonGitRoots    map[string]bool // non-git repo roots that need basename prefix in relative paths
 	Verbose        bool
 	Logger         func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
-	LLMClient      llm.Client                       // optional LLM client for auto-summarization
-	AutoSummarize  bool                             // enable post-index LLM summarization
+	LLMClient      llm.Client                       // optional client for explicit RunSummarization calls only
+	AutoSummarize  bool                             // legacy opt-in for explicit RunSummarization; never run by Start
 	PostIndexHook  func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
+	PostChangeHook func(ctx context.Context) error  // optional model-free hook after a successful watch event
 	ShowProgress   bool                             // show progress bars during sync/index (independent of Verbose)
 	// MarkTranscripts records, on a document that turns out to be a meeting
 	// transcript, that it is one.
@@ -73,6 +74,7 @@ type Indexer struct {
 	autoSummarize   bool
 	markTranscripts bool
 	postIndexHook   func(ctx context.Context) error
+	postChangeHook  func(ctx context.Context) error
 
 	mu           sync.Mutex
 	filesIndexed int
@@ -121,6 +123,7 @@ func NewIndexer(cfg IndexerConfig) *Indexer {
 		autoSummarize:   cfg.AutoSummarize,
 		markTranscripts: cfg.MarkTranscripts,
 		postIndexHook:   cfg.PostIndexHook,
+		postChangeHook:  cfg.PostChangeHook,
 		changedFiles:    make(map[string]struct{}),
 	}
 }
@@ -549,11 +552,6 @@ func (idx *Indexer) Start(ctx context.Context) error {
 			stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal, elapsed)
 	}
 
-	// Run auto-summarization if configured (full index: all groups).
-	if idx.autoSummarize && idx.llmClient != nil {
-		idx.runSummarization(ctx, nil)
-	}
-
 	// Run post-index hook (e.g., cross-service linker).
 	if idx.postIndexHook != nil {
 		if err := idx.postIndexHook(ctx); err != nil {
@@ -588,12 +586,15 @@ func (idx *Indexer) Start(ctx context.Context) error {
 }
 
 func (idx *Indexer) handleEvent(ctx context.Context, evt watcher.Event) {
+	changed := false
 	switch evt.Op {
 	case watcher.Create, watcher.Write:
 		if err := idx.IndexFileWithTimestamp(ctx, evt.Path, time.Now()); err != nil {
 			idx.mu.Lock()
 			idx.errors = append(idx.errors, fmt.Sprintf("index %s: %v", evt.Path, err))
 			idx.mu.Unlock()
+		} else {
+			changed = true
 		}
 	case watcher.Remove, watcher.Rename:
 		relPath := idx.toRelativePath(evt.Path)
@@ -601,6 +602,13 @@ func (idx *Indexer) handleEvent(ctx context.Context, evt watcher.Event) {
 			idx.mu.Lock()
 			idx.errors = append(idx.errors, fmt.Sprintf("delete %s: %v", relPath, err))
 			idx.mu.Unlock()
+		} else {
+			changed = true
+		}
+	}
+	if changed && idx.postChangeHook != nil {
+		if err := idx.postChangeHook(ctx); err != nil {
+			idx.log("Warning: post-change hook failed: %v", err)
 		}
 	}
 }
@@ -626,8 +634,8 @@ func (idx *Indexer) Stats() IndexStats {
 	return stats
 }
 
-// RunSummarization runs LLM-assisted summarization if auto-summarize is enabled
-// and an LLM client is available. Safe to call externally after sync operations.
+// RunSummarization explicitly runs service summaries with the configured client.
+// Sync and watch never call this method; automatic work is queued by the CLI.
 // It scopes summarization to groups affected by changed files.
 func (idx *Indexer) RunSummarization(ctx context.Context) {
 	if idx.autoSummarize && idx.llmClient != nil {
@@ -636,7 +644,7 @@ func (idx *Indexer) RunSummarization(ctx context.Context) {
 }
 
 // runSummarization queries all nodes, groups them by top-level directory,
-// and uses the LLM to generate per-service and codebase-wide summaries.
+// and uses the LLM to generate per-service summaries on demand.
 // If changedFiles is non-nil, only groups containing changed files are summarized.
 // Pass nil to summarize all groups (e.g., after a full index).
 func (idx *Indexer) runSummarization(ctx context.Context, changedFiles []string) {
@@ -675,7 +683,13 @@ func (idx *Indexer) runSummarization(ctx context.Context, changedFiles []string)
 	summarizer := NewSummarizer(idx.llmClient, idx.store, idx.log, idx.verbose)
 
 	// Summarize each top-level directory group as a "service".
-	groups := GroupNodesByTopDir(allNodes, basePaths)
+	var sourceNodes []*graph.Node
+	for _, n := range allNodes {
+		if n.Properties["generated"] != "true" && (n.FilePath != "" || n.Package != "") {
+			sourceNodes = append(sourceNodes, n)
+		}
+	}
+	groups := GroupNodesByTopDir(sourceNodes, basePaths)
 	for groupName, nodes := range groups {
 		// Skip groups unaffected by changes (when scoping is active).
 		if affectedGroups != nil {
@@ -692,18 +706,6 @@ func (idx *Indexer) runSummarization(ctx context.Context, changedFiles []string)
 		if err := summarizer.SummarizeService(ctx, groupName, nodes); err != nil {
 			idx.log("Summarization of %s failed: %v", groupName, err)
 		}
-		// Architecture analysis per service group.
-		if err := summarizer.SummarizeArchitecture(ctx, groupName, nodes); err != nil {
-			idx.log("Architecture analysis of %s failed: %v", groupName, err)
-		}
-	}
-
-	// Summarize overall patterns.
-	if idx.verbose {
-		idx.log("  Summarizing codebase patterns...")
-	}
-	if err := summarizer.SummarizePatterns(ctx, allNodes); err != nil {
-		idx.log("Pattern summarization failed: %v", err)
 	}
 
 	if idx.verbose {

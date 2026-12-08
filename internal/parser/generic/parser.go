@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"log"
 	"mime"
 	"path/filepath"
 	"strings"
@@ -25,27 +24,21 @@ const (
 // registered language parser. It creates NodeDocument nodes with raw text
 // as DocComment and builds directory hierarchy nodes.
 //
-// When a docs.Provider is available, it uses LLM-based topic extraction
-// to create NodeTopic nodes and EdgeHasTopic edges.
+// Cached enrichment can supply topics and summaries. Parsing never calls a
+// model; uncached content is enriched by the persistent queue.
 type GenericParser struct {
-	excludeExts  []string
-	docsProvider docs.Provider
-	docsCache    *docs.Cache
-	maxImageRes  int
+	excludeExts []string
+	docsCache   *docs.Cache
 }
 
 // NewGenericParser creates a new GenericParser.
-// docsProvider and docsCache may be nil (graceful degradation to raw text).
-// maxImageRes is the max longest-edge resolution for image downscaling (default 1024).
-func NewGenericParser(excludeExts []string, docsProvider docs.Provider, docsCache *docs.Cache, maxImageRes int) *GenericParser {
-	if maxImageRes <= 0 {
-		maxImageRes = 1024
-	}
+// The provider and image-resolution arguments are retained for source
+// compatibility; model work and downscaling now belong to queue handlers.
+// A nil cache produces raw text/image placeholders without enrichment.
+func NewGenericParser(excludeExts []string, _ docs.Provider, docsCache *docs.Cache, _ int) *GenericParser {
 	return &GenericParser{
-		excludeExts:  excludeExts,
-		docsProvider: docsProvider,
-		docsCache:    docsCache,
-		maxImageRes:  maxImageRes,
+		excludeExts: excludeExts,
+		docsCache:   docsCache,
 	}
 }
 
@@ -119,8 +112,8 @@ func (p *GenericParser) ParseFileWithHash(ctx context.Context, filePath string, 
 		},
 	}
 
-	// A document's text is read at most once: a cached summary saves the
-	// model call, but the sections still need the text.
+	// A document's text is read at most once. A cached summary is replayed,
+	// but the sections still need the source text.
 	var docText string
 	var docErr error
 	docRead := false
@@ -166,7 +159,7 @@ func (p *GenericParser) ParseFileWithHash(ctx context.Context, filePath string, 
 			if err != nil || len(strings.TrimSpace(text)) < 10 {
 				docNode.DocComment = fmt.Sprintf("Document file: %s (%s, %d bytes)", fileName, mimeType, len(content))
 			} else {
-				// Feed extracted text through LLM topic extraction if available.
+				// Replay any cached enrichment; otherwise keep the source text.
 				extraction := p.extractTopicsWithCtx(ctx, filePath, contentHash, []byte(text))
 				if extraction != nil {
 					docNode.DocComment = extraction.Summary
@@ -265,85 +258,15 @@ func (p *GenericParser) checkCache(filePath, contentHash string) *docs.Extractio
 	return nil
 }
 
-// isCacheSkipped returns true if extraction was previously skipped for this hash.
-func (p *GenericParser) isCacheSkipped(contentHash string) bool {
-	return p.docsCache != nil && p.docsCache.IsSkipped(contentHash)
-}
-
-// extractTopicsWithCtx tries to extract topics via LLM, using the cache for dedup.
-// Returns nil if no provider is available or extraction fails.
+// extractTopicsWithCtx replays completed enrichment without calling a model.
 func (p *GenericParser) extractTopicsWithCtx(ctx context.Context, filePath, contentHash string, content []byte) *docs.ExtractionResult {
-	if p.docsProvider == nil {
-		return nil
-	}
-
-	// Check cache first.
-	if cached := p.checkCache(filePath, contentHash); cached != nil {
-		return cached
-	}
-	if p.isCacheSkipped(contentHash) {
-		return nil
-	}
-
-	text := ExtractText(filePath, content)
-	if len(strings.TrimSpace(text)) < 50 {
-		return nil // too short for meaningful extraction
-	}
-
-	extraction, err := p.docsProvider.ExtractTopics(ctx, text)
-	if err != nil {
-		if p.docsCache != nil {
-			_ = p.docsCache.MarkSkipped(filePath, contentHash)
-		}
-		log.Printf("[docs] extraction failed for %s: %v", filePath, err)
-		return nil
-	}
-
-	// Cache the result.
-	if p.docsCache != nil {
-		_ = p.docsCache.Store(filePath, contentHash, extraction)
-	}
-
-	return extraction
+	return p.checkCache(filePath, contentHash)
 }
 
-// describeImageWithCtx tries to describe an image via LLM, using the cache for dedup.
-// Returns nil if no provider is available or description fails.
+// describeImageWithCtx replays a cached description; downscaling/model work is
+// owned by the queue's image-describe handler.
 func (p *GenericParser) describeImageWithCtx(ctx context.Context, filePath, contentHash string, content []byte, mimeType string) *docs.ExtractionResult {
-	if p.docsProvider == nil {
-		return nil
-	}
-
-	// Check cache first.
-	if cached := p.checkCache(filePath, contentHash); cached != nil {
-		return cached
-	}
-	if p.isCacheSkipped(contentHash) {
-		return nil
-	}
-
-	// Downscale image for LLM consumption.
-	imgData, _, _, err := DownscaleImage(content, mimeType, p.maxImageRes)
-	if err != nil {
-		log.Printf("[docs] image downscale failed for %s: %v", filePath, err)
-		return nil
-	}
-
-	extraction, err := p.docsProvider.DescribeImage(ctx, imgData, "image/jpeg")
-	if err != nil {
-		if p.docsCache != nil {
-			_ = p.docsCache.MarkSkipped(filePath, contentHash)
-		}
-		log.Printf("[docs] image description failed for %s: %v", filePath, err)
-		return nil
-	}
-
-	// Cache the result.
-	if p.docsCache != nil {
-		_ = p.docsCache.Store(filePath, contentHash, extraction)
-	}
-
-	return extraction
+	return p.checkCache(filePath, contentHash)
 }
 
 // detectMIMEType returns the MIME type for a file path based on extension.
