@@ -9,7 +9,20 @@ entries. Filtering, predicates and prefix limits apply only after visibility.
 GetNode, QueryNodes, GetEdges, GetNeighbors, ResolvePrefix and Stats share this
 rule. Edges whose source or target is absent are hidden. Legacy ownerless edges
 derive their owner from the physical source node. Layer-local parser edges are
-visible; cross-file reference resolution is the separate p3-edges activity.
+visible. Cross-file edges are resolved by the same resolver used to materialize
+main: visible layer source files plus unmasked main files whose persisted
+references name a layer symbol. The resolver sees snapshot-aware file and
+symbol lookups and replays persisted references even when linking cleared a
+node's mutable properties. It never writes graph rows.
+
+The database owner's layer runtime caches the resulting adjacency index by the
+ordered scope generations, including main, read inside the request snapshot.
+Concurrent misses for a view coalesce; cached GetEdges/GetNeighbors calls use
+adjacency lookup rather than resolving the layer again. The cache retains at
+most 128 generation/view entries and evicts arbitrarily at capacity; eviction
+only costs a rebuild. Old snapshots cannot reuse newer results. Returned edges
+are copies. Physical foreground edges for re-resolved owners are replaced by
+the resolved result, while other unmasked edges retain the endpoint checks.
 
 Pathless derived code nodes come from materialized scopes and are tagged
 `approximate=true` in a layered view. Shared meetings/relations are not tagged.

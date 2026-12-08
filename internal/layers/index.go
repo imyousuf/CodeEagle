@@ -115,6 +115,16 @@ func (i *Index) Symbols(name string) []parsecache.Binding {
 func (i *Index) References(name string) []parsecache.Binding {
 	return append([]parsecache.Binding(nil), i.refs[name]...)
 }
+
+// ReferenceBindings returns persisted evidence even when a consumer has
+// cleared the corresponding node property after materialising main's edges.
+func (i *Index) ReferenceBindings() []parsecache.Binding {
+	var out []parsecache.Binding
+	for _, bindings := range i.refs {
+		out = append(out, bindings...)
+	}
+	return out
+}
 func (i *Index) Token(token string) []string { return append([]string(nil), i.tokens[token]...) }
 func (i *Index) Edges(path string) []*graph.Edge {
 	out := make([]*graph.Edge, 0, len(i.edges[path]))

@@ -2,7 +2,6 @@ package linker
 
 import (
 	"context"
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"sort"
 )
@@ -12,7 +11,7 @@ import (
 // Use one instance per sync; it deliberately owns no persistent state.
 type Changes struct {
 	graph.Store
-	base       *embedded.BranchStore
+	base       changeStore
 	paths      map[string]bool
 	affected   map[string]bool
 	names      map[string]bool
@@ -23,7 +22,7 @@ type Changes struct {
 	manifests  bool
 }
 
-func CaptureChanges(s *embedded.BranchStore) *Changes {
+func CaptureChanges(s changeStore) *Changes {
 	return &Changes{Store: s, base: s, paths: map[string]bool{}, affected: map[string]bool{}, names: map[string]bool{}, oldNames: map[string]bool{}, addedNames: map[string]bool{}, newPaths: map[string]bool{}}
 }
 func (c *Changes) capture(ctx context.Context, path string) error {

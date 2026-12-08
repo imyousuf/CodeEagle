@@ -2,15 +2,14 @@ package linker
 
 import (
 	"context"
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"sort"
 	"strings"
 )
 
 type symbolReader interface {
-	SymbolsNamed(context.Context, string) ([]embedded.FileIndexEntry, error)
-	FileReferences(context.Context, string) ([]embedded.FileIndexEntry, error)
+	SymbolsNamed(context.Context, string) ([]FileIndexEntry, error)
+	FileReferences(context.Context, string) ([]FileIndexEntry, error)
 }
 
 // loadTargets reads the changed owners and exact-name candidates, never all

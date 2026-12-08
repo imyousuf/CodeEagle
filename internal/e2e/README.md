@@ -19,7 +19,7 @@ Enable the gates in these activities, preserving the expected results:
 | Activity | Tests |
 | --- | --- |
 | p3-mask (enabled) | Changed functions/files in branch, attached, detached and dirty views; multi-scope filters |
-| p3-edges | Dropped calls and preserved cross-file calls after function/file edits in all four views |
+| p3-edges (enabled) | Dropped calls and preserved cross-file calls after function/file edits in all four views; explicitly pinned symbol/call after main deletes it |
 | p3-advance | Main deletes a symbol and branch keeps the symbol and its incoming call |
 
 The later gates include their earlier identity/layer prerequisites. Each gated
@@ -34,7 +34,7 @@ same exact function/path set, and refs for ViewKept must return only ViewCaller
 when call is true, otherwise no callers. Those APIs do not exist in p0; no
 mock command or passing placeholder stands in for them. Cross-file preservation
 assertions are retained in TestChangedViewCalls; node/file cases run all query,
-keyword, rag and CLI find assertions without depending on p3-edges. Production
+keyword, rag and CLI find assertions. Cross-file cases now also run. Production
 sync activation and migration of old full branch scopes belongs to p3-advance.
 
 Run: go test -race -count=1 ./internal/e2e/... ./internal/graph/...

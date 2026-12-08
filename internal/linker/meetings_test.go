@@ -2,20 +2,16 @@ package linker
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph/memstore"
 )
 
 func meetingTestStore(t *testing.T) graph.Store {
 	t.Helper()
-	store, err := embedded.NewStore(filepath.Join(t.TempDir(), "graph.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
+	store := memstore.New()
 	t.Cleanup(func() { store.Close() })
 	return store
 }

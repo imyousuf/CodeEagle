@@ -397,15 +397,12 @@ func TestChangedViews(t *testing.T) {
 	testChangedViews(t, false)
 }
 
-// Cross-file assertions are retained here until p3-edges resolves references.
+// Cross-file assertions exercise the shared read-time resolver.
 func TestChangedViewCalls(t *testing.T) { testChangedViews(t, true) }
 func testChangedViews(t *testing.T, checkCalls bool) {
 	for _, mode := range []string{"branch", "attached", "detached", "dirty"} {
 		for _, op := range []string{"functions", "files", "drop_call"} {
 			t.Run(mode+"/"+op, func(t *testing.T) {
-				if op == "drop_call" || checkCalls {
-					t.Skip("enabled by p3-edges")
-				}
 				f := newFixture(t)
 				f.sync(t, f.repo.Dir)
 				git(t, f.repo.Dir, "branch", "feature")
@@ -477,4 +474,31 @@ func TestMainDeletionPreservesBranchSymbolAndCall(t *testing.T) {
 	f.assertView(t, dir, baseline, true)
 	f.sync(t, dir)
 	f.assertView(t, dir, baseline, true)
+}
+
+// Explicit pinning isolates read-time resolution from p3-advance's automatic
+// pin-before-publication workflow. Main's deleted incoming edge is recovered
+// from its persisted reference to the branch's retained symbol.
+func TestPinnedBranchSymbolAndCallAfterMainDeletion(t *testing.T) {
+	f := newFixture(t)
+	f.sync(t, f.repo.Dir)
+	git(t, f.repo.Dir, "branch", "feature")
+	dir, err := f.repo.Worktree(context.Background(), "pinned", "feature", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.sync(t, dir)
+	if err := os.Remove(filepath.Join(f.repo.Dir, "kept.go")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, f.repo.Dir, "add", "-A")
+	git(t, f.repo.Dir, "commit", "-qm", "delete kept on main")
+	f.sync(t, f.repo.Dir)
+	// Rebuild the branch manifest against the new main, explicitly pinning
+	// kept.go to its old branch blob. No automatic pinning is asserted here.
+	f.repo.MainCommit = git(t, f.repo.Dir, "rev-parse", "HEAD")
+	f.sync(t, dir)
+	f.assertView(t, dir, baseline, true)
+	want := []string{"ViewCaller@view.go", "ViewDeleted@deleted.go", "ViewRemoved@view.go", "ViewRenamed@rename.go"}
+	f.assertView(t, f.repo.Dir, want, false)
 }

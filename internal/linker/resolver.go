@@ -3,7 +3,6 @@ package linker
 import (
 	"context"
 	"fmt"
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"maps"
 	"path/filepath"
@@ -86,7 +85,7 @@ func (r *Resolver) ResolveFiles(ctx context.Context, paths []string) ([]*graph.E
 		}
 	}
 	if indexed, ok := r.base.(interface {
-		FileReferences(context.Context, string) ([]embedded.FileIndexEntry, error)
+		FileReferences(context.Context, string) ([]FileIndexEntry, error)
 	}); ok {
 		for p := range sources {
 			refs, err := indexed.FileReferences(ctx, p)

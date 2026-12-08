@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -21,12 +22,7 @@ const (
 
 // FileIndexEntry retains parser evidence independently of mutable graph node
 // properties. Kind is the reference property or the defined symbol's node type.
-type FileIndexEntry struct {
-	Name     string
-	FilePath string
-	NodeID   string
-	Kind     string
-}
+type FileIndexEntry = linker.FileIndexEntry
 
 // Both directions live in the same family: scope, direction, name/path,
 // path/name, node, kind. NUL terminators make prefix scans component-exact.
@@ -65,7 +61,7 @@ func nodeEntries(n *graph.Node) (refs, syms []FileIndexEntry) {
 	add := func(dst *[]FileIndexEntry, name, kind string) {
 		name = strings.TrimSpace(name)
 		if name != "" {
-			*dst = append(*dst, FileIndexEntry{name, n.FilePath, n.ID, kind})
+			*dst = append(*dst, FileIndexEntry{Name: name, FilePath: n.FilePath, NodeID: n.ID, Kind: kind})
 		}
 	}
 	for _, prop := range []string{"unresolved_calls", "implements", "bases", "extends"} {

@@ -15,15 +15,17 @@ import (
 type layerRuntime struct {
 	once  sync.Once
 	cache *daemonlayers.Cache
+	edges daemonlayers.EdgeCache
 }
 type readScope struct {
 	name  string
 	index *layers.Index
 }
 type maskedView struct {
-	store  *BranchStore
-	scopes []readScope
-	owners map[string]int
+	store   *BranchStore
+	runtime *layerRuntime
+	scopes  []readScope
+	owners  map[string]int
 }
 
 // layerView must run inside snapshotContext. Never treat a corrupt/missing
@@ -59,7 +61,7 @@ func (s *BranchStore) layerView(ctx context.Context) (*maskedView, error) {
 		runtime = &layerRuntime{}
 	} // internal admin/test handles
 	runtime.once.Do(func() { b := s.LayerStorage(); runtime.cache = daemonlayers.New(layers.NewStore(b), b.Cache(), 512) })
-	v := &maskedView{store: s, owners: map[string]int{}}
+	v := &maskedView{store: s, runtime: runtime, owners: map[string]int{}}
 	active := false
 	for rank, scope := range s.readBranches {
 		var i *layers.Index
@@ -176,12 +178,19 @@ func (v *maskedView) nodes(ctx context.Context, filter graph.NodeFilter) ([]*gra
 }
 
 // Edges with no historical owner are conservatively attributed to their
-// physical source node. Layer edges are local parser edges only (p3-edges
-// adds cross-file reference resolution later).
+// physical source node. Layer-local and read-time resolved edges come from
+// the snapshot's generation-keyed adjacency cache.
 func (v *maskedView) edges(ctx context.Context, nodeID string, kind graph.EdgeType) ([]*graph.Edge, error) {
+	resolved, err := v.resolvedEdges(ctx)
+	if err != nil {
+		return nil, err
+	}
 	seen := map[string]bool{}
-	var out []*graph.Edge
-	err := v.store.read(ctx, func(txn *badger.Txn) error {
+	out := resolved.Query(nodeID, kind)
+	for _, e := range out {
+		seen[e.ID] = true
+	}
+	err = v.store.read(ctx, func(txn *badger.Txn) error {
 		for rank, scope := range v.scopes {
 			visit := func(e *graph.Edge, owner string) {
 				if seen[e.ID] {
@@ -190,6 +199,9 @@ func (v *maskedView) edges(ctx context.Context, nodeID string, kind graph.EdgeTy
 				seen[e.ID] = true
 				if owner == "" {
 					owner = e.Properties[PropOwnerPath]
+				}
+				if resolved.Replaces(owner) && (e.Properties["linker_lane"] == "foreground" || e.Properties["kind"] == "cross_file") {
+					return
 				}
 				if owner == "" {
 					if n, err := getNodeInTxn(txn, scope.name, e.SourceID); err == nil {
@@ -209,11 +221,6 @@ func (v *maskedView) edges(ctx context.Context, nodeID string, kind graph.EdgeTy
 				out = append(out, e)
 			}
 			if scope.index != nil {
-				for path := range scope.index.Files() {
-					for _, e := range scope.index.Edges(path) {
-						visit(e, path)
-					}
-				}
 				continue
 			}
 			if nodeID != "" {

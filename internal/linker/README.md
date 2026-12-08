@@ -20,13 +20,26 @@ manifest tables are loaded only for source rules that need them. Indexed stores
 never scan the whole symbol graph; legacy Store adapters without the index
 capability retain a full-query fallback. A test rejects target scans for calls.
 
+The resolver and dependency tracker now depend on graph/index interfaces, not
+the embedded store. `FileIndexEntry` is shared by the embedded alias, preserving
+the persisted format and existing method signatures. Embedded layered reads use
+this exact resolver with snapshot-aware point lookups. Core rule tests use the
+kit memory store to avoid an import cycle; the unchanged scoped parity and
+service integration assertions still run against Badger as external tests.
+
+Layer resolution is cached by the ordered view generations (including main),
+with adjacency indexes for subsequent reads. The focused performance benchmark
+is `BenchmarkLayerResolution` in `internal/graph/embedded`: 140 and 1800 source
+paths, warm parse artifacts, cold resolved edges, followed by cached GetEdges.
+Run with `go test -race -run NONE -bench BenchmarkLayerResolution -benchtime 3x -benchmem ./internal/graph/embedded`.
+
 `RunScoped` publishes edges grouped by reference owner. `owner_path` identifies
 the file producing the relationship, including service aggregate dependencies.
 `linker_lane` separates foreground/background edges from parser output.
 `ReplaceLinkedEdges` uses the owner index and one transaction per file; parser
 nodes and edges and incoming edges owned by other files survive. Oversized
 transactions fail atomically. Main is the only sync scope that materializes
-links; feature linking is deferred to layered read resolution.
+links; feature views resolve links on reads without materialization.
 
 Known service-to-file membership is maintained by the scoped resolver, so file
 replacement, addition and rename do not wait for background discovery. New

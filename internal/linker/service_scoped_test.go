@@ -1,8 +1,9 @@
-package linker
+package linker_test
 
 import (
 	"context"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	. "github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"testing"
 )
