@@ -10,8 +10,10 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	kitsearch "github.com/imyousuf/CodeEagle/pkg/kit/search"
 )
 
 type captureKey struct{}
@@ -138,6 +140,9 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 	s := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
 	var response daemon.Response
 	err = s.Snapshot(ctx, func(snapshot context.Context) error {
+		if o.postings != nil {
+			snapshot = kitsearch.WithCandidates(snapshot, o.postings.Candidates)
+		}
 		var e error
 		if write || r.Operation == "wait" {
 			response = daemon.Response{Version: daemon.Version}
@@ -163,6 +168,20 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		response.BackgroundRetryAt = job.BackgroundRetryAt
 		response.FileErrors = job.FileErrors
 		response.FileErrorCount = len(job.FileErrors)
+		switch r.Operation {
+		case "find_symbol", "refs", "callers", "impls":
+			var symbols search.SymbolResult
+			if e = json.Unmarshal(response.Payload, &symbols); e != nil {
+				return e
+			}
+			symbols.View = response.View
+			symbols.Generation = response.Generation
+			symbols.PendingEmbeddings = response.PendingEmbeddings
+			response.Payload, e = json.Marshal(symbols)
+			if e != nil {
+				return e
+			}
+		}
 		if write && r.Operation == "command" {
 			response.Payload = job.Output
 		}

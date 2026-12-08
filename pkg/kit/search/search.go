@@ -264,20 +264,11 @@ func KeywordSearch(ctx context.Context, store graph.Store, query string, embedda
 
 	// One scan for every term, counting what it visits so rarity can be
 	// judged against the graph rather than against the hits alone.
-	scanned := 0
-	nodes, err := store.QueryNodes(ctx, graph.NodeFilter{NameMatch: func(name string) bool {
-		scanned++
-		tokens := Tokenize(name)
-		for _, term := range kw.Terms {
-			if TermCredit(term, tokens) > 0 {
-				return true
-			}
-		}
-		return false
-	}})
+	candidates, err := KeywordCandidates(ctx, store, kw.Terms)
 	if err != nil {
 		return kw
 	}
+	scanned, nodes := candidates.Scanned, candidates.Names
 
 	// credit[nodeID][termIndex]
 	credit := make(map[string][]float64)
@@ -304,11 +295,8 @@ func KeywordSearch(ctx context.Context, store graph.Store, query string, embedda
 			}
 		}
 	}
-	for i, term := range kw.Terms {
-		pkgNodes, err := store.QueryNodes(ctx, graph.NodeFilter{Package: term})
-		if err != nil {
-			continue
-		}
+	for i := range kw.Terms {
+		pkgNodes := candidates.Packages[i]
 		for _, n := range pkgNodes {
 			record(n, i, 1)
 		}

@@ -19,7 +19,7 @@ func (s *BranchStore) ReplaceLinkedEdges(ctx context.Context, path string, edges
 	if path == "" {
 		return fmt.Errorf("linked edges require an owner path")
 	}
-	return s.update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		ids, err := ownedEdgeIDs(txn, s.writeBranch, path)
 		if err != nil {
 			return err

@@ -45,6 +45,8 @@ func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*gra
 }
 
 func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error {
+	unlock := s.lockNotifications()
+	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -58,6 +60,9 @@ func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []
 		txn.Discard()
 		return err
 	}
+	if mutations == nil {
+		mutations = []fileMutation{}
+	}
 	for _, m := range mutations {
 		if err = ctx.Err(); err != nil {
 			break
@@ -70,7 +75,7 @@ func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []
 		err = ctx.Err()
 	}
 	if err == nil {
-		err = txn.Commit()
+		err = s.commitNotified(txn, mutations)
 	}
 	txn.Discard()
 	if !errors.Is(err, badger.ErrTxnTooBig) {
@@ -86,13 +91,14 @@ func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMuta
 		return err
 	}
 	pending := 0
+	var committed []fileMutation
 	for _, m := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err := m.apply(txn)
 		if errors.Is(err, badger.ErrTxnTooBig) && pending > 0 {
-			if err := txn.Commit(); err != nil {
+			if err := s.commitNotified(txn, committed); err != nil {
 				return fmt.Errorf("commit file chunk: %w", err)
 			}
 			txn = s.db.NewTransaction(true)
@@ -100,17 +106,19 @@ func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMuta
 				return err
 			}
 			pending = 0
+			committed = nil
 			err = m.apply(txn)
 		}
 		if err != nil {
 			return fmt.Errorf("write file chunk: %w", err)
 		}
 		pending++
+		committed = append(committed, m)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return txn.Commit()
+	return s.commitNotified(txn, committed)
 }
 
 func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path string, nodes []*graph.Node, edges []*graph.Edge) ([]fileMutation, error) {

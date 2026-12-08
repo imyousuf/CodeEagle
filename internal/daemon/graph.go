@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	kitsearch "github.com/imyousuf/CodeEagle/pkg/kit/search"
 )
 
 var ErrReadOnly = errors.New("daemon graph client is read-only; use index requests")
@@ -23,12 +24,15 @@ type GraphRequest struct {
 	EdgeType  graph.EdgeType
 	Direction graph.Direction
 	Filter    WireFilter
+	Terms     []string
 }
 
 func HandleGraph(ctx context.Context, store graph.Store, r GraphRequest) (json.RawMessage, error) {
 	var value any
 	var err error
 	switch r.Method {
+	case "keyword_candidates":
+		value, err = kitsearch.KeywordCandidates(ctx, store, r.Terms)
 	case "get":
 		value, err = store.GetNode(ctx, r.ID)
 	case "query":
@@ -47,6 +51,12 @@ func HandleGraph(ctx context.Context, store graph.Store, r GraphRequest) (json.R
 		return nil, err
 	}
 	return json.Marshal(value)
+}
+
+func (g *GraphClient) KeywordCandidates(ctx context.Context, terms []string) (*kitsearch.Candidates, error) {
+	var c *kitsearch.Candidates
+	err := g.call(ctx, GraphRequest{Method: "keyword_candidates", Terms: terms}, &c)
+	return c, err
 }
 
 // GraphClient can be shared by MCP calls: it has no mutable per-call state.
@@ -112,3 +122,19 @@ func (*GraphClient) DeleteEdge(context.Context, string) error      { return ErrR
 func (*GraphClient) DeleteByFile(context.Context, string) error    { return ErrReadOnly }
 
 var _ graph.Store = (*GraphClient)(nil)
+
+func (g *GraphClient) SymbolSearch(ctx context.Context, r kitsearch.SymbolRequest) (*kitsearch.SymbolResult, error) {
+	payload, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	response, err := g.Client.Call(ctx, Request{Operation: r.Method, ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload})
+	if err != nil {
+		return nil, err
+	}
+	var out kitsearch.SymbolResult
+	if err = json.Unmarshal(response.Payload, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/daemon/postings"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/search"
@@ -21,6 +22,7 @@ import (
 type daemonOwner struct {
 	cfg       *config.Config
 	graph     *embedded.BranchStore
+	postings  *postings.Index
 	vectors   *vectorstore.VectorStore
 	lock      *daemon.Lock
 	server    *daemon.Server
@@ -47,7 +49,13 @@ func openDaemonOwner(cfg *config.Config) (*daemonOwner, error) {
 		lock.Close()
 		return nil, err
 	}
-	return &daemonOwner{cfg: &copy, graph: graph, lock: lock}, nil
+	index, err := postings.New(context.Background(), graph)
+	if err != nil {
+		graph.Close()
+		lock.Close()
+		return nil, err
+	}
+	return &daemonOwner{cfg: &copy, graph: graph, postings: index, lock: lock}, nil
 }
 func (o *daemonOwner) serve(ctx context.Context) error {
 	if err := o.startScheduler(ctx); err != nil {
@@ -70,6 +78,9 @@ func (o *daemonOwner) Close() {
 		}
 		if o.vectors != nil {
 			o.vectors.Close()
+		}
+		if o.postings != nil {
+			o.postings.Close()
 		}
 		o.graph.Close()
 		o.lock.Close()
@@ -133,6 +144,17 @@ func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (da
 	store := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
 	ctx = context.WithValue(ctx, daemonOwnerKey{}, o)
 	switch r.Operation {
+	case "find_symbol", "refs", "callers", "impls":
+		var request search.SymbolRequest
+		if err := json.Unmarshal(r.Payload, &request); err != nil {
+			return result, err
+		}
+		request.Method = r.Operation
+		symbols, e := search.Symbols(ctx, store, request)
+		if e != nil {
+			return result, e
+		}
+		result.Payload, err = json.Marshal(symbols)
 	case "vector_meta":
 		if o.vectors == nil {
 			result.Payload = json.RawMessage("null")

@@ -65,15 +65,31 @@ func (s *BranchStore) bumpGeneration(txn *badger.Txn) error {
 	return txn.Set(generationKey(s.writeBranch), b[:])
 }
 func (s *BranchStore) update(fn func(*badger.Txn) error) error {
+	return s.updateChanges(fn, nil)
+}
+func (s *BranchStore) updateTracked(fn func(*badger.Txn) error, ms ...fileMutation) error {
+	if ms == nil {
+		ms = []fileMutation{}
+	}
+	return s.updateChanges(fn, ms)
+}
+func (s *BranchStore) updateChanges(fn func(*badger.Txn) error, ms []fileMutation) error {
+	unlock := s.lockNotifications()
+	defer unlock()
 	// Contended generation keys must not trap a caller in an unbounded
 	// retry loop. The scheduler/caller can retry after this bounded attempt.
 	for attempt := 0; attempt < 32; attempt++ {
-		err := s.db.Update(func(txn *badger.Txn) error {
+		txn := s.db.NewTransaction(true)
+		err := func() error {
 			if err := s.bumpGeneration(txn); err != nil {
 				return err
 			}
-			return fn(txn)
-		})
+			if err := fn(txn); err != nil {
+				return err
+			}
+			return s.commitNotified(txn, ms)
+		}()
+		txn.Discard()
 		if !errors.Is(err, badger.ErrConflict) {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/agents"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/mcp"
+	"github.com/imyousuf/CodeEagle/internal/search"
 )
 
 func newMCPCmd() *cobra.Command {
@@ -61,6 +62,13 @@ This command is typically invoked automatically by the Claude CLI via
 			// session would stop the worker syncing until the session ended.
 			v := newVerbs(cfg)
 			defer v.Close()
+			symbolStore := symbolReader(cfg)
+			defer symbolStore.Close()
+			for _, tool := range mcp.NewSymbolTools(func(ctx context.Context, r search.SymbolRequest) (*search.SymbolResult, error) {
+				return search.Symbols(ctx, symbolStore, r)
+			}) {
+				registry.Register(tool)
+			}
 			for _, tool := range verbTools(v) {
 				registry.Register(tool)
 			}

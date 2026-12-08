@@ -29,6 +29,7 @@ const (
 // All keys are prefixed with the branch name, enabling N-branch support in a single DB.
 type BranchStore struct {
 	db           *badger.DB
+	notify       *notifications
 	writeBranch  string
 	readBranches []string // ordered by priority; first branch wins for duplicate IDs
 	// path is where this database lives, so an operation taking another
@@ -49,6 +50,7 @@ type BranchStore struct {
 func (s *BranchStore) View(write string, reads []string) *BranchStore {
 	return &BranchStore{
 		db:           s.db,
+		notify:       s.notify,
 		writeBranch:  write,
 		readBranches: append([]string(nil), reads...),
 		path:         s.path,
@@ -71,7 +73,7 @@ func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchS
 	if err != nil {
 		return nil, fmt.Errorf("open badger db: %w", err)
 	}
-	return &BranchStore{db: db, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
+	return &BranchStore{db: db, notify: newNotifications(), writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
 }
 
 // NewReadOnlyBranchStore opens a BadgerDB-backed graph store in read-only mode,
@@ -83,7 +85,7 @@ func NewReadOnlyBranchStore(dbPath, writeBranch string, readBranches []string) (
 	if err != nil {
 		return nil, err
 	}
-	return &BranchStore{db: db, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
+	return &BranchStore{db: db, notify: newNotifications(), writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
 }
 
 // openBadgerReadOnly tries to open BadgerDB in read-only mode. If the WAL needs
@@ -183,7 +185,7 @@ func (s *BranchStore) AddNode(_ context.Context, node *graph.Node) error {
 	if err != nil {
 		return fmt.Errorf("marshal node: %w", err)
 	}
-	return s.update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		var changes []fileMutation
 		if old, err := getNodeInTxn(txn, b, node.ID); err == nil {
 			if err := removeFileEntries(txn, b, old.FilePath, old.ID, func(k []byte) { changes = append(changes, fileMutation{key: k, remove: true}) }); err != nil {
@@ -220,7 +222,7 @@ func (s *BranchStore) AddNode(_ context.Context, node *graph.Node) error {
 			}
 		}
 		return nil
-	})
+	}, fileMutation{key: nodeKey(b, node.ID), value: data})
 }
 
 func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
@@ -229,7 +231,7 @@ func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
 	if err != nil {
 		return fmt.Errorf("marshal node: %w", err)
 	}
-	return s.update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		// Read existing node to clean up old indexes if fields changed.
 		old, err := getNodeInTxn(txn, b, node.ID)
 		if err != nil {
@@ -271,14 +273,14 @@ func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
 			}
 		}
 		return nil
-	})
+	}, fileMutation{key: nodeKey(b, node.ID), value: data})
 }
 
 func (s *BranchStore) DeleteNode(_ context.Context, id string) error {
 	b := s.writeBranch
-	return s.update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		return deleteNodeInTxn(txn, b, id)
-	})
+	}, fileMutation{key: nodeKey(b, id), remove: true})
 }
 
 // deleteNodeInTxn removes a node and all its edges within a transaction.
@@ -445,7 +447,7 @@ func (s *BranchStore) AddEdge(_ context.Context, edge *graph.Edge) error {
 	if edge == nil {
 		return fmt.Errorf("add edge: nil edge")
 	}
-	return s.update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		owner := ""
 		if source, err := getNodeFromBranches(txn, s.readBranches, edge.SourceID); err == nil {
 			owner = source.FilePath
@@ -489,7 +491,7 @@ func (s *BranchStore) AddEdge(_ context.Context, edge *graph.Edge) error {
 
 func (s *BranchStore) DeleteEdge(_ context.Context, id string) error {
 	b := s.writeBranch
-	return s.update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		return deleteEdgeInTxn(txn, b, id)
 	})
 }

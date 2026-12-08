@@ -28,7 +28,7 @@ func (s *LayerStorage) Update(ctx context.Context, scope string, fn func(*badger
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.store.View(scope, []string{scope}).update(func(txn *badger.Txn) error {
+	return s.store.View(scope, []string{scope}).updateTracked(func(txn *badger.Txn) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

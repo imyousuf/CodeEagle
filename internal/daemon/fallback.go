@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	kitsearch "github.com/imyousuf/CodeEagle/pkg/kit/search"
 )
 
 // ReadStore is a concurrency-safe, stateless adapter for long-lived MCP tools.
@@ -13,6 +14,16 @@ import (
 type ReadStore struct {
 	Database, ViewRoot, RepositoryID string
 	Open                             func(context.Context) (graph.Store, error)
+	SymbolFallback                   func(context.Context, graph.Store, kitsearch.SymbolRequest) (*kitsearch.SymbolResult, error)
+}
+
+func (s *ReadStore) KeywordCandidates(ctx context.Context, terms []string) (*kitsearch.Candidates, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return kitsearch.KeywordCandidates(ctx, g, terms)
 }
 
 func (s *ReadStore) acquire(ctx context.Context) (graph.Store, func(), error) {
@@ -83,3 +94,20 @@ func (*ReadStore) DeleteEdge(context.Context, string) error      { return ErrRea
 func (*ReadStore) DeleteByFile(context.Context, string) error    { return ErrReadOnly }
 
 var _ graph.Store = (*ReadStore)(nil)
+
+func (s *ReadStore) SymbolSearch(ctx context.Context, r kitsearch.SymbolRequest) (*kitsearch.SymbolResult, error) {
+	g, done, err := s.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	var result *kitsearch.SymbolResult
+	if remote, ok := g.(kitsearch.SymbolSearcher); ok {
+		result, err = remote.SymbolSearch(ctx, r)
+	} else if s.SymbolFallback != nil {
+		result, err = s.SymbolFallback(ctx, g, r)
+	} else {
+		return nil, errors.New("symbol index reader is missing")
+	}
+	return result, err
+}
