@@ -534,7 +534,44 @@ installation.
 
 ### Syncs are slower than expected
 
-Document and image enrichment calls a model per file. On a large or
-image-heavy project the first sync is long; later ones only touch what
-changed. `--concurrency 1` means projects queue behind each other, which is
-deliberate.
+Document and image model calls run in the background enrichment lane. Inspect
+`sync --timings` to distinguish indexing, linking and vector work from queued
+enrichment. `--concurrency 1` means projects queue behind each other.
+# Package summary refresh
+
+The main sync publishes deterministic package cards as node properties without
+calling a model. Cards contain package docs, the package README's first paragraph,
+exported signatures, endpoints, imports/importers and test names. Cards are kept
+out of embedding text until retrieval evaluation approves a ranking change.
+Incremental publication uses the changed/deleted files and their package and
+import indexes. Proven private Go edits reuse the public card and refresh only
+its body hashes; package membership is cache data in queue.db. README and public
+surface changes rebuild the affected card. A full sync rebuilds all cards.
+
+`agents.auto_summarize` defaults to false. When enabled, the daemon refreshes
+package summaries after code publication. Body-only changes preserve freshness;
+README/package-doc changes, three signature changes, or additions/removals of at
+least ten percent of the exported surface queue work. Smaller deltas accumulate
+against the last generated summary. Model/prompt changes queue low-priority work.
+The old version stays visible with `stale`, `stale_since` and `surface_delta`
+properties while a refresh is pending. Each response is published with its input
+digests, prompt/model identity, timestamp and version in one package-node update;
+a generation/digest check rejects a response if code moved during the call.
+
+Priority combines surface-delta size and persisted package query hits. Defaults:
+five seconds to settle, thirty minutes between package attempts, twenty calls per
+rolling hour, and two dollars per UTC day. `agents.summaries` configures these
+limits. Each attempt reserves $0.10 before constructing a client; failures and
+uncertain calls retain that charge. This is a configured conservative accounting
+reservation, not a provider invoice or a token-price estimate. Intent, attempts,
+hit counts and spend survive restarts in the existing queue database.
+
+`codeeagle summarize [--package P] [--force]` uses the same policy on demand on
+the default branch. It may wait for the short settle delay, and reports queued
+work when budgets or debounce defer it. `--force` bypasses freshness and debounce,
+but keeps the default-branch guard and spending caps. Status reports stale summary
+count and age p95 when summaries are enabled or a generated summary exists.
+Branch results join default summaries at read time with `approximate=true`;
+branch syncs never update fallback nodes. Packages without a default summary
+have cards only.
+

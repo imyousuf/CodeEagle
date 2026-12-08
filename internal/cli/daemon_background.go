@@ -8,7 +8,6 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/docs"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
-	"github.com/imyousuf/CodeEagle/internal/indexer"
 	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
@@ -41,8 +40,13 @@ func (o *daemonOwner) runBackground(ctx context.Context, job daemon.JobState) (d
 	if !defaultModelScope(repoPaths(cfg), branch) {
 		return result, nil
 	}
+	if work.SummariesOnly {
+		continued, e := o.summaryContinuation(ctx, cfg, store, work)
+		continued.PendingIDs = job.PendingIDs
+		return continued, e
+	}
 	log := func(string, ...any) {}
-	if err := queueModelWork(ctx, cfg, store, repoPaths(cfg)); err != nil {
+	if err := queueModelWork(ctx, cfg, store, repoPaths(cfg), work.Paths); err != nil {
 		return result, err
 	}
 	if err := drainGlobalLinks(ctx, cfg, store, log, true); err != nil {
@@ -77,7 +81,29 @@ func (o *daemonOwner) runBackground(ctx context.Context, job daemon.JobState) (d
 	} else {
 		autoRelations(ctx, cfg, store, repoPaths(cfg), nil, log, log)
 	}
+	summaryResult, e := o.summaryContinuation(ctx, cfg, store, work)
+	if e != nil {
+		return result, e
+	}
+	result.RetryAt = summaryResult.RetryAt
+	result.Continuation = summaryResult.Continuation
 	return result, ctx.Err()
+}
+
+func (o *daemonOwner) summaryContinuation(ctx context.Context, cfg *config.Config, s *embedded.BranchStore, work backgroundWork) (daemon.BackgroundResult, error) {
+	if !cfg.Agents.AutoSummarize {
+		return daemon.BackgroundResult{}, nil
+	}
+	due, err := refreshPackageSummaries(ctx, cfg, s, "")
+	if err != nil {
+		return daemon.BackgroundResult{}, err
+	}
+	result := daemon.BackgroundResult{RetryAt: due}
+	if !due.IsZero() {
+		work.SummariesOnly = true
+		result.Continuation, _ = json.Marshal(work)
+	}
+	return result, nil
 }
 
 // syncBackgroundVectors never discovers work by scanning the graph on a save.
@@ -166,20 +192,9 @@ func drainBackgroundModels(ctx context.Context, cfg *config.Config, store *embed
 		return err
 	}
 	log := func(string, ...any) {}
-	if err := drainModelJobs(ctx, qs, queue.JobServiceSummary, store.WriteBranch(), "", func(job *queue.Job) error {
-		groups, err := summaryGroups(ctx, store, repoPaths(cfg), job.Package)
-		if err != nil {
-			return err
-		}
-		nodes := groups[job.Package]
-		if len(nodes) == 0 {
-			return nil
-		}
-		if err := getClient(); err != nil {
-			return err
-		}
-		return indexer.NewSummarizer(client, store, log, false).RefreshService(ctx, job.Package, nodes, false)
-	}); err != nil {
+	// Legacy service jobs are acknowledged; package refresh intent is persisted
+	// independently and obeys the shared freshness/budget lane.
+	if err := drainModelJobs(ctx, qs, queue.JobServiceSummary, store.WriteBranch(), "", func(*queue.Job) error { return nil }); err != nil {
 		return err
 	}
 	return drainModelJobs(ctx, qs, queue.JobLLMLink, store.WriteBranch(), "", func(*queue.Job) error {

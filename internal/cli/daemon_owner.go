@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/daemon/postings"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 )
@@ -20,15 +22,17 @@ import (
 // daemonOwner lives in cli so command handlers and RunSync can be injected
 // without the transport depending on CLI or the worker importing CLI.
 type daemonOwner struct {
-	cfg       *config.Config
-	graph     *embedded.BranchStore
-	postings  *postings.Index
-	vectors   *vectorstore.VectorStore
-	lock      *daemon.Lock
-	server    *daemon.Server
-	scheduler *daemon.Scheduler
-	write     sync.Mutex
-	close     sync.Once
+	summaryModels sync.Mutex
+	summaryQueue  *queue.Store
+	cfg           *config.Config
+	graph         *embedded.BranchStore
+	postings      *postings.Index
+	vectors       *vectorstore.VectorStore
+	lock          *daemon.Lock
+	server        *daemon.Server
+	scheduler     *daemon.Scheduler
+	write         sync.Mutex
+	close         sync.Once
 	// Set before Serve: RunSync and request-level command adapters are wired
 	// here, while the transport and graph client remain independent of Cobra.
 	index    func(context.Context, *config.Config, []string) error
@@ -55,7 +59,14 @@ func openDaemonOwner(cfg *config.Config) (*daemonOwner, error) {
 		lock.Close()
 		return nil, err
 	}
-	return &daemonOwner{cfg: &copy, graph: graph, postings: index, lock: lock}, nil
+	qs, err := queue.Open(filepath.Join(copy.ConfigDir, "queue.db"))
+	if err != nil {
+		index.Close()
+		graph.Close()
+		lock.Close()
+		return nil, err
+	}
+	return &daemonOwner{cfg: &copy, graph: graph, postings: index, lock: lock, summaryQueue: qs}, nil
 }
 func (o *daemonOwner) serve(ctx context.Context) error {
 	if err := o.startScheduler(ctx); err != nil {
@@ -81,6 +92,9 @@ func (o *daemonOwner) Close() {
 		}
 		if o.postings != nil {
 			o.postings.Close()
+		}
+		if o.summaryQueue != nil {
+			o.summaryQueue.Close()
 		}
 		o.graph.Close()
 		o.lock.Close()
@@ -144,6 +158,28 @@ func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (da
 	store := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
 	ctx = context.WithValue(ctx, daemonOwnerKey{}, o)
 	switch r.Operation {
+	case "summarize":
+		var request packageSummaryRequest
+		if e := json.Unmarshal(r.Payload, &request); e != nil {
+			return result, e
+		}
+		command := newSummarizeCmd()
+		var out bytes.Buffer
+		command.SetOut(&out)
+		command.SetErr(&out)
+		args := []string{}
+		if request.Package != "" {
+			args = append(args, "--package", request.Package)
+		}
+		if request.Force {
+			args = append(args, "--force")
+		}
+		command.SetArgs(args)
+		e := command.ExecuteContext(context.WithValue(ctx, commandConfigKey{}, cfg))
+		if e != nil {
+			return result, e
+		}
+		result.Payload, err = json.Marshal(out.String())
 	case "find_symbol", "refs", "callers", "impls":
 		var request search.SymbolRequest
 		if err := json.Unmarshal(r.Payload, &request); err != nil {

@@ -8,12 +8,15 @@ import (
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	kitsearch "github.com/imyousuf/CodeEagle/pkg/kit/search"
+	"time"
 )
 
 type captureKey struct{}
@@ -102,6 +105,16 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		}
 	}
 	var revision uint64
+	// Explicit summary requests use the serialized model lane outside a read
+	// transaction; stamp their reply with a fresh snapshot after publication.
+	var manualSummary *daemon.Response
+	if r.Operation == "summarize" {
+		reply, e := o.handleOperation(ctx, r)
+		if e != nil {
+			return daemon.Response{}, e
+		}
+		manualSummary = &reply
+	}
 	if r.Fresh {
 		if root == "" {
 			return daemon.Response{}, errors.New("fresh requires a repository view")
@@ -139,6 +152,14 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 	}
 	s := o.graph.View(branch, append(reads, embedded.MeetingScope, embedded.RelationScope))
 	var response daemon.Response
+	summaryHits := map[string]uint64{}
+	summaryMethod := r.Operation
+	if r.Operation == "command" {
+		var command commandRequest
+		if json.Unmarshal(r.Payload, &command) == nil && len(command.Path) > 0 {
+			summaryMethod = command.Path[0]
+		}
+	}
 	err = s.Snapshot(ctx, func(snapshot context.Context) error {
 		if o.postings != nil {
 			snapshot = kitsearch.WithCandidates(snapshot, o.postings.Candidates)
@@ -147,7 +168,11 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		if write || r.Operation == "wait" {
 			response = daemon.Response{Version: daemon.Version}
 		} else {
-			response, e = o.handleOperation(snapshot, r)
+			if manualSummary != nil {
+				response = *manualSummary
+			} else {
+				response, e = o.handleOperation(snapshot, r)
+			}
 			if e != nil {
 				return e
 			}
@@ -187,8 +212,42 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		}
 		response.CompletedRevision = job.Completed
 		response.RequestedRevision = job.Requested
+		if !write {
+			main := branch
+			if len(reads) > 0 {
+				main = reads[len(reads)-1]
+			}
+			response.Payload, summaryHits = stampPackageResults(snapshot, s, response.Payload, summaryMethod, main, !defaultModelScope(repoPaths(cfg), branch))
+		}
+		if r.Operation == "status" {
+			packages, e := s.QueryNodes(snapshot, graph.NodeFilter{Type: graph.NodePackage})
+			if e != nil {
+				return e
+			}
+			modules, e := s.QueryNodes(snapshot, graph.NodeFilter{Type: graph.NodeModule})
+			if e != nil {
+				return e
+			}
+			packages = append(packages, modules...)
+			counts := summaries.Counts(packages, time.Now())
+			response.StaleSummaries = counts.Stale
+			response.SummaryStalenessP95Seconds = counts.StalenessAgeP95Seconds
+		}
 		return nil
 	})
+	if err == nil && cfg.Agents.AutoSummarize && o.summaryQueue != nil && len(summaryHits) > 0 {
+		hitScope := branch
+		if len(reads) > 1 {
+			hitScope = reads[len(reads)-1]
+		}
+		_, _ = o.summaryQueue.UpdateSummaries(hitScope, func(st *queue.SummaryState) error {
+			for pkg, n := range summaryHits {
+				st.Hits[pkg] += n
+			}
+			return nil
+		})
+	}
+
 	return response, err
 }
 

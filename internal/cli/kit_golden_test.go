@@ -406,6 +406,11 @@ func dumpKitGraph(t *testing.T, dbPath string) string {
 		}
 		delete(v, "updated_at")
 		if props, ok := v["properties"].(map[string]any); ok {
+			if _, ok := props["package_card"]; ok {
+				if _, ok := props["stale_since"]; ok {
+					props["stale_since"] = "$STALE_SINCE"
+				}
+			}
 			delete(props, "graph_source")
 			delete(props, "linker_lane") // storage provenance, pinned separately
 		}

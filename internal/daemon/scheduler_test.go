@@ -10,6 +10,78 @@ import (
 	"time"
 )
 
+func TestSummaryContinuationIsPersistedWithoutFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := &testJobs{states: map[string]JobState{}}
+	due := time.Now().Add(700 * time.Millisecond)
+	first := make(chan struct{}, 1)
+	scheduler, err := NewScheduler(ctx, p, func(context.Context, Request) (JobResult, error) {
+		raw, _ := json.Marshal(BackgroundWork{Root: "view"})
+		return JobResult{Background: raw}, nil
+	}, func(context.Context, JobState) (BackgroundResult, error) {
+		first <- struct{}{}
+		raw, _ := json.Marshal(BackgroundWork{Root: "view", SummariesOnly: true})
+		return BackgroundResult{RetryAt: due, Continuation: raw}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scheduler.Close()
+	revision, err := scheduler.Submit(ctx, "view", Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.Wait(ctx, "view", revision); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-first:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		jobs, _ := p.LoadJobs(ctx)
+		if jobs["view"].BackgroundRetryAt.Equal(due) {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	scheduler.Close()
+	jobs, _ := p.LoadJobs(ctx)
+	state := jobs["view"]
+	if state.BackgroundFailures != 0 || state.BackgroundCompleted == revision || !state.BackgroundRetryAt.Equal(due) {
+		t.Fatalf("continuation was lost: %+v", state)
+	}
+	ran := make(chan JobState, 1)
+	restarted, err := NewScheduler(ctx, p, func(context.Context, Request) (JobResult, error) {
+		t.Error("completed code job replayed")
+		return JobResult{}, nil
+	}, func(_ context.Context, j JobState) (BackgroundResult, error) {
+		ran <- j
+		return BackgroundResult{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	select {
+	case j := <-ran:
+		var work BackgroundWork
+		if json.Unmarshal(j.Background, &work) != nil || !work.SummariesOnly || time.Now().Before(due) {
+			t.Fatalf("bad continuation %+v", j)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 type testJobs struct {
 	mu     sync.Mutex
 	states map[string]JobState

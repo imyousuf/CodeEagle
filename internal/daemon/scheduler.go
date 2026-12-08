@@ -36,14 +36,17 @@ type JobResult struct {
 }
 
 type BackgroundWork struct {
-	Root     string
-	Full     bool
-	Paths    []string
-	Meetings bool
+	SummariesOnly bool
+	Root          string
+	Full          bool
+	Paths         []string
+	Meetings      bool
 }
 
 type BackgroundResult struct {
-	PendingIDs []string
+	PendingIDs   []string
+	RetryAt      time.Time
+	Continuation json.RawMessage
 }
 
 func unionStrings(a, b []string) []string {
@@ -236,7 +239,16 @@ func (s *Scheduler) run(background bool) {
 		if background {
 			s.backgroundView = ""
 			s.backgroundCancel = nil
-			if err == nil {
+			if err == nil && !backgroundResult.RetryAt.IsZero() && state.BackgroundRevision == job.BackgroundRevision {
+				state.BackgroundFailures = 0
+				state.BackgroundError = ""
+				state.BackgroundRetryAt = backgroundResult.RetryAt
+				state.PendingIDs = backgroundResult.PendingIDs
+				state.PendingEmbeddings = len(state.PendingIDs)
+				if state.BackgroundRevision == job.BackgroundRevision && len(backgroundResult.Continuation) > 0 {
+					state.Background = backgroundResult.Continuation
+				}
+			} else if err == nil {
 				state.BackgroundFailures = 0
 				state.BackgroundError = ""
 				state.BackgroundRetryAt = time.Time{}
@@ -272,6 +284,7 @@ func (s *Scheduler) run(background bool) {
 					state.Error = mergeErr.Error()
 				} else {
 					state.Background = merged
+					state.BackgroundRetryAt = time.Time{}
 					state.BackgroundRevision = job.Requested
 					if len(result.PendingIDs) > 0 {
 						state.PendingIDs = unionStrings(state.PendingIDs, result.PendingIDs)

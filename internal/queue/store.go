@@ -3,8 +3,10 @@ package queue
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -99,22 +101,69 @@ const (
 
 // Store is a persistent job queue backed by BadgerDB.
 type Store struct {
-	db *badger.DB
+	db       *badger.DB
+	release  func() error
+	once     sync.Once
+	closeErr error
+}
+
+var sharedQueues = struct {
+	sync.Mutex
+	dbs map[string]*queueHandle
+}{dbs: map[string]*queueHandle{}}
+
+type queueHandle struct {
+	db   *badger.DB
+	refs int
 }
 
 // Open opens a queue store at the given path.
 func Open(dbPath string) (*Store, error) {
+	path, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if canonical, e := filepath.EvalSymlinks(path); e == nil {
+		path = canonical
+	}
+	sharedQueues.Lock()
+	defer sharedQueues.Unlock()
+	if h := sharedQueues.dbs[path]; h != nil {
+		h.refs++
+		return queueStore(path, h.db), nil
+	}
 	opts := badgerutil.TunedOptions(dbPath, badgerutil.DBRoleTertiary)
 	db, err := badger.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("open queue store: %w", err)
 	}
-	return &Store{db: db}, nil
+	sharedQueues.dbs[path] = &queueHandle{db: db, refs: 1}
+	return queueStore(path, db), nil
+}
+func queueStore(path string, db *badger.DB) *Store {
+	return &Store{db: db, release: func() error {
+		sharedQueues.Lock()
+		defer sharedQueues.Unlock()
+		h := sharedQueues.dbs[path]
+		h.refs--
+		if h.refs == 0 {
+			delete(sharedQueues.dbs, path)
+			return db.Close()
+		}
+		return nil
+	}}
 }
 
 // Close closes the queue store.
 func (s *Store) Close() error {
-	return s.db.Close()
+	s.once.Do(func() {
+		if s.release != nil {
+			s.closeErr = s.release()
+		} else {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
 }
 
 // indexKey builds the scannable secondary index key.

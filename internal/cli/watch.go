@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"github.com/imyousuf/CodeEagle/internal/docs"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
@@ -158,8 +159,16 @@ func newWatchCmd() *cobra.Command {
 
 			// Watch saves only queue model work; do not rerun global linker
 			// phases or drain the queue for every filesystem event.
+			cardChanges := summaries.Capture(store, paths)
 			queueAfterIndex := func(hookCtx context.Context) error {
-				if err := queueModelWork(hookCtx, cfg, store, paths); err != nil {
+				cardPaths, err := cardChanges.CardPaths(hookCtx)
+				if err != nil {
+					return err
+				}
+				if err := publishPackageCards(hookCtx, cfg, store, paths, cardChanges.Old, false, "", cardPaths, cardChanges.ImporterPaths(), cardChanges.StablePaths()); err != nil {
+					return err
+				}
+				if err := queueModelWork(hookCtx, cfg, store, paths, cardChanges.ChangedPaths()); err != nil {
 					return err
 				}
 				if defaultModelScope(paths, store.WriteBranch()) {
@@ -167,6 +176,7 @@ func newWatchCmd() *cobra.Command {
 						return err
 					}
 				}
+				cardChanges.Reset()
 				return nil
 			}
 			// Initial post-index hook: deterministic linker + queue + vectors.
@@ -200,7 +210,7 @@ func newWatchCmd() *cobra.Command {
 				// indexing can find it later and additionally extract who spoke
 				// and what was agreed. It stays in the documents index either way.
 				MarkTranscripts: cfg.Transcripts.Enabled,
-				GraphStore:      store,
+				GraphStore:      cardChanges,
 				ParserRegistry:  registry,
 				WatcherConfig:   wcfg,
 				RepoRoots:       paths,

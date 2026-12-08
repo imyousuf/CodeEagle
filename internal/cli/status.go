@@ -11,10 +11,12 @@ import (
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"github.com/imyousuf/CodeEagle/internal/embedding"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	"time"
 )
 
 func printDaemonJobStatus(out io.Writer, reply daemon.Response) {
@@ -78,6 +80,26 @@ func newStatusCmd() *cobra.Command {
 			}
 
 			// Show vector search status.
+			packages, e := store.QueryNodes(cmd.Context(), graph.NodeFilter{Type: graph.NodePackage})
+			if e != nil {
+				return e
+			}
+			modules, e := store.QueryNodes(cmd.Context(), graph.NodeFilter{Type: graph.NodeModule})
+			if e != nil {
+				return e
+			}
+			packages = append(packages, modules...)
+			seenSummary := false
+			for _, n := range packages {
+				if n.Properties["summary_text"] != "" {
+					seenSummary = true
+					break
+				}
+			}
+			if cfg.Agents.AutoSummarize || seenSummary {
+				counts := summaries.Counts(packages, time.Now())
+				fmt.Fprintf(out, "  Stale package summaries: %d\n  Summary staleness p95: %.0fs\n", counts.Stale, counts.StalenessAgeP95Seconds)
+			}
 			showVectorStatusContext(cmd.Context(), cfg, store, currentBranch, out)
 
 			// Show git branch info for configured repositories.

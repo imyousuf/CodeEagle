@@ -21,20 +21,22 @@ type Request struct {
 	Payload      json.RawMessage `json:"payload,omitempty"`
 }
 type Response struct {
-	Version            int             `json:"version"`
-	View               string          `json:"view,omitempty"`
-	Generation         uint64          `json:"generation"`
-	Revision           uint64          `json:"revision,omitempty"`
-	CompletedRevision  uint64          `json:"completed_revision"`
-	RequestedRevision  uint64          `json:"requested_revision"`
-	PendingEmbeddings  int             `json:"pending_embeddings"`
-	BackgroundFailures int             `json:"background_failures"`
-	BackgroundError    string          `json:"background_error,omitempty"`
-	BackgroundRetryAt  time.Time       `json:"background_retry_at,omitempty"`
-	FileErrorCount     int             `json:"file_error_count"`
-	FileErrors         []FileError     `json:"file_errors,omitempty"`
-	Payload            json.RawMessage `json:"payload,omitempty"`
-	Error              string          `json:"error,omitempty"`
+	StaleSummaries             int             `json:"stale_summaries,omitempty"`
+	SummaryStalenessP95Seconds float64         `json:"summary_staleness_p95_seconds,omitempty"`
+	Version                    int             `json:"version"`
+	View                       string          `json:"view,omitempty"`
+	Generation                 uint64          `json:"generation"`
+	Revision                   uint64          `json:"revision,omitempty"`
+	CompletedRevision          uint64          `json:"completed_revision"`
+	RequestedRevision          uint64          `json:"requested_revision"`
+	PendingEmbeddings          int             `json:"pending_embeddings"`
+	BackgroundFailures         int             `json:"background_failures"`
+	BackgroundError            string          `json:"background_error,omitempty"`
+	BackgroundRetryAt          time.Time       `json:"background_retry_at,omitempty"`
+	FileErrorCount             int             `json:"file_error_count"`
+	FileErrors                 []FileError     `json:"file_errors,omitempty"`
+	Payload                    json.RawMessage `json:"payload,omitempty"`
+	Error                      string          `json:"error,omitempty"`
 }
 
 type FileError struct {

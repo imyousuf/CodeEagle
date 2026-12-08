@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"io"
 	"os"
 	"path/filepath"
@@ -104,6 +105,18 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		return err
 	}
 	defer store.Close()
+	// Share the existing queue handle across linker/enrichment stages. Direct
+	// sync otherwise opens and closes the same Badger DB several times; the
+	// daemon already holds this lease for its lifetime.
+	primarySync := defaultModelScope(paths, currentBranch)
+	cmdCtx = context.WithValue(cmdCtx, summaryPrimaryKey{}, primarySync)
+	if primarySync {
+		queueLease, e := queue.Open(filepath.Join(cfg.ConfigDir, "queue.db"))
+		if e != nil {
+			return e
+		}
+		defer queueLease.Close()
+	}
 
 	// Auto-import if .CodeEagle.conf is available.
 	if cfg.ProjectConf != nil && cfg.ProjectConfDir != "" {
@@ -179,10 +192,12 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	// Capture parser evidence before any file replacement or deletion.
 	var linkChanges *linker.Changes
 	var indexGraph graph.Store = store
-	if defaultModelScope(paths, currentBranch) {
+	if primarySync {
 		linkChanges = linker.CaptureChanges(store)
 		indexGraph = linkChanges
 	}
+	cardChanges := summaries.Capture(indexGraph, paths)
+	indexGraph = cardChanges
 	// Create indexer.
 	idx := indexer.NewIndexer(indexer.IndexerConfig{
 		// A document that is also a transcript is marked as one, so meeting
@@ -240,6 +255,20 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 			}
 		}
 	}
+	timer.Start("summarize")
+	cardPaths, err := cardChanges.CardPaths(cmdCtx)
+	if err != nil {
+		return err
+	}
+	var cardErr error
+	if full {
+		cardErr = publishPackageCards(cmdCtx, cfg, store, paths, cardChanges.Old, false, "")
+	} else {
+		cardErr = publishPackageCards(cmdCtx, cfg, store, paths, cardChanges.Old, false, "", cardPaths, cardChanges.ImporterPaths(), cardChanges.StablePaths())
+	}
+	if cardErr != nil {
+		return cardErr
+	}
 	if sopts.afterCodeSync != nil {
 		if err := sopts.afterCodeSync(cmdCtx, cfg, store); err != nil {
 			return err
@@ -251,11 +280,11 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		}
 	} else {
 		timer.Start("summarize")
-		if err := queueModelWork(cmdCtx, cfg, store, paths); err != nil {
+		if err := queueModelWork(cmdCtx, cfg, store, paths, cardChanges.ChangedPaths()); err != nil {
 			warnFn("Warning: queue model enrichment: %v", err)
 		}
 		timer.Start("enrichment")
-		if (idx.HasChanges() || full) && defaultModelScope(paths, store.WriteBranch()) {
+		if (idx.HasChanges() || full) && primarySync {
 			if err := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); err != nil {
 				warnFn("Warning: queue enrichment: %v", err)
 			}

@@ -636,7 +636,13 @@ agents:
   llm_provider: claude-cli  # claude-cli, anthropic, vertex-ai, baseten, ollama
   model: sonnet             # see docs/models.md for every identifier
   auto_link: true           # queue LLM linking after default-branch sync/watch; run link --llm
-  auto_summarize: false     # queue service summaries; run summarize on demand
+  auto_summarize: false     # optional package-summary background refresh
+  summaries:
+    calls_per_hour: 20
+    daily_budget_usd: 2
+    reserved_per_call_usd: 0.10 # charged before each attempt, including failures
+    settle_seconds: 5
+    debounce_minutes: 30
   # api_key: $(keyring get anthropic.com you@example.com)
   #                          # any provider; expanded like any other value.
   #                          # ANTHROPIC_API_KEY is still read when unset.
@@ -798,18 +804,20 @@ Sync and watch never construct an agents LLM client or call generative models
 for service summaries, LLM linking, topics, or image descriptions. Generic
 parsing publishes raw text/sections and image metadata immediately, replaying
 completed enrichment from the content-hash cache when available. On the default
-branch, `auto_summarize` and `auto_link` persist `service-summary` and `llm-link`
-jobs; they do not execute them. Feature branches and detached checkouts do not
-enqueue or run these models. Non-git projects use their `default` scope.
+branch, package cards and freshness decisions publish without a model, and
+`auto_summarize` queues package refresh intent. `auto_link` persists LLM-link jobs.
+The daemon executes model work in its background lane; feature branches and
+detached checkouts never generate their own summaries. Non-git projects use
+their `default` scope.
 
-Until the daemon exists, run `summarize [--package P] [--force]`, `link --llm`,
-and `queue run` explicitly on the default branch. Plain `link` is deterministic.
-Summaries reuse an exact input digest/model/prompt version; `--force` refreshes
-them. Pattern/architecture summaries are no longer part of automatic or service
-summarization. The future package-card/surface-delta/debounce lane is not yet
-implemented. Vector embeddings and opt-in, Jev-key-gated relations retain their
-existing execution paths in this phase. A sync without a docs provider may
-complete model-free queue bookkeeping, preserving existing CLI output.
+Without a daemon, run `summarize [--package P] [--force]`, `link --llm`, and
+`queue run` explicitly on the default branch. Plain `link` is deterministic.
+Package summaries use public-surface freshness decisions, a five-second settle
+delay, thirty-minute debounce, persisted hourly caps and daily reservations;
+body-only edits stay fresh. `--force` bypasses freshness/debounce but retains
+spend limits. Current cards and stale/approximate summary flags are properties
+on package nodes; cards do not change embedding text. See docs/worker.md for
+configuration and accounting. Pattern/architecture summaries are not automatic.
 
 ### Build & Test
 ```bash
