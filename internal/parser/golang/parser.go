@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	goparser "go/parser"
 	"go/token"
+	"go/types"
 	"strings"
 	"unicode"
 
@@ -1244,7 +1245,12 @@ func typeExprString(expr ast.Expr) string {
 	case *ast.SelectorExpr:
 		return typeExprString(t.X) + "." + t.Sel.Name
 	case *ast.ArrayType:
+		if t.Len != nil {
+			return types.ExprString(t)
+		}
 		return "[]" + typeExprString(t.Elt)
+	case *ast.Ellipsis:
+		return "..." + typeExprString(t.Elt)
 	case *ast.MapType:
 		return "map[" + typeExprString(t.Key) + "]" + typeExprString(t.Value)
 	case *ast.InterfaceType:
@@ -1258,7 +1264,9 @@ func typeExprString(expr ast.Expr) string {
 		}
 		return typeExprString(t.X) + "[" + strings.Join(args, ", ") + "]"
 	default:
-		return fmt.Sprintf("%T", expr)
+		// Function types, channels, inline structs and anything else: print
+		// the expression as written rather than its Go AST type.
+		return types.ExprString(expr)
 	}
 }
 

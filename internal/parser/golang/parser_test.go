@@ -1030,3 +1030,31 @@ func caller() {
 	}
 	t.Error("caller function not found")
 }
+
+// Signatures must show parameter types as written. Function types, variadics,
+// channels, fixed-size arrays and inline structs used to print as their Go
+// AST type (logFn *ast.FuncType, opts *ast.Ellipsis), which misleads anyone
+// reading the signature to call the function.
+func TestSignatureTypesAsWritten(t *testing.T) {
+	src := `package sig
+
+func Run(logFn func(format string, args ...any), done <-chan struct{}, key [4]byte, opts ...Option) (err error) {
+	return nil
+}
+
+type Option func(*settings)
+type settings struct{}
+`
+	result, err := NewParser().ParseFile("sig/sig.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, ok := indexByName(result.Nodes)["Run"]
+	if !ok {
+		t.Fatal("Run not parsed")
+	}
+	want := "func Run(logFn func(format string, args ...any), done <-chan struct{}, key [4]byte, opts ...Option) (err error)"
+	if n.Signature != want {
+		t.Errorf("signature\n got %q\nwant %q", n.Signature, want)
+	}
+}
