@@ -1,0 +1,15 @@
+explain
+Target: 1 results
+example.go:3-5 func Target(n int) int — Target adds one.
+  L3 func Target(n int) int {
+  L4  return helper(n) + 1
+  L5 }
+callees: 1
+example.go:6 func helper(n int) int
+callers (top 5): 2
+example.go:7 func Caller() int
+example_test.go:2 func TestTarget()
+tests: 1
+example_test.go:2 func TestTarget() [Calls/static]
+package sample
+example.go:1 package_card: 2 signatures, 1 tests

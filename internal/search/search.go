@@ -37,7 +37,6 @@ var (
 	// CodeNodeTypes are the code entities that earn the code-type bonus.
 	CodeNodeTypes = kitsearch.CodeNodeTypes
 
-	DeduplicateResults   = kitsearch.DeduplicateResults
 	QueryTerms           = kitsearch.QueryTerms
 	Tokenize             = kitsearch.Tokenize
 	TermGroups           = kitsearch.TermGroups
@@ -64,7 +63,7 @@ func KeywordSearch(ctx context.Context, store graph.Store, query string) *Keywor
 			if active {
 				ctx = kitsearch.WithCandidates(ctx, kitsearch.ScanCandidates)
 			}
-			result = kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable)
+			result = dedupeKeywords(ctx, store, kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable))
 			return nil
 		})
 		if err != nil {
@@ -72,7 +71,7 @@ func KeywordSearch(ctx context.Context, store graph.Store, query string) *Keywor
 		}
 		return result
 	}
-	return kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable)
+	return dedupeKeywords(ctx, store, kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable))
 }
 
 // Hybrid ranks graph nodes for a query as `rag` does: by vector similarity,
@@ -98,12 +97,12 @@ func Hybrid(ctx context.Context, store graph.Store, vs VectorSearcher, query str
 					vs = maskedVectors{VectorSearcher: vs, store: s}
 				}
 			}
-			result, err = kitsearch.Hybrid(ctx, store, vs, query, opts)
+			result, err = hybridPackages(ctx, store, vs, query, opts)
 			return err
 		})
 		return result, err
 	}
-	return kitsearch.Hybrid(ctx, store, vs, query, opts)
+	return hybridPackages(ctx, store, vs, query, opts)
 }
 
 type maskedVectors struct {

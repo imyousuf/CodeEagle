@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/imyousuf/CodeEagle/internal/cli/codeverbs"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
@@ -256,6 +257,11 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			symbols.Generation = response.Generation
 			symbols.PendingEmbeddings = response.PendingEmbeddings
 			response.Payload, e = json.Marshal(symbols)
+			if e != nil {
+				return e
+			}
+		default:
+			response.Payload, e = codeverbs.Stamp(r.Operation, response.Payload, response.View, response.Generation, response.PendingEmbeddings)
 			if e != nil {
 				return e
 			}

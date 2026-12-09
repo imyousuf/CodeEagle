@@ -1,0 +1,6 @@
+def
+Target: 1 results
+example.go:3-5 func Target(n int) int — Target adds one.
+  L3 func Target(n int) int {
+  L4  return helper(n) + 1
+  L5 }

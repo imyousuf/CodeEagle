@@ -9,7 +9,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"encoding/json"
 	"github.com/imyousuf/CodeEagle/internal/agents"
+	"github.com/imyousuf/CodeEagle/internal/cli/codeverbs"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/mcp"
 	"github.com/imyousuf/CodeEagle/internal/search"
@@ -57,6 +59,11 @@ This command is typically invoked automatically by the Claude CLI via
 			}
 
 			registry := agents.NewRegistry()
+			for _, tool := range codeverbs.Tools(func(ctx context.Context, op string, payload json.RawMessage) (json.RawMessage, error) {
+				return dispatchCodeVerb(ctx, cfg, op, payload)
+			}) {
+				registry.Register(tool)
+			}
 			// No tool holds the graph open between calls: a read-only handle
 			// keeps every writer out while it is open, so one kept for the
 			// session would stop the worker syncing until the session ended.

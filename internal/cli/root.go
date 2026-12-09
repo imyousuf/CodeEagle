@@ -2,7 +2,11 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"github.com/imyousuf/CodeEagle/internal/cli/codeverbs"
+	"github.com/imyousuf/CodeEagle/internal/config"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -73,6 +77,13 @@ func init() {
 	bindFlag("project_name", "project-name")
 
 	// Add subcommands
+	rootCmd.AddCommand(codeverbs.Commands(func(ctx context.Context, op string, payload json.RawMessage) (json.RawMessage, error) {
+		cfg, err := config.LoadForReading()
+		if err != nil {
+			return nil, err
+		}
+		return dispatchCodeVerb(ctx, cfg, op, payload)
+	})...)
 	rootCmd.AddCommand(newInitCmd())
 	rootCmd.AddCommand(newWatchCmd())
 	rootCmd.AddCommand(newStatusCmd())

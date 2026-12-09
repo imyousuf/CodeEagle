@@ -1,0 +1,7 @@
+pkg
+package sample
+example.go:1 package_card: 2 signatures, 1 tests
+sample.Caller Function func Caller() int
+sample.Target Function func Target(n int) int
+tests: TestTarget
+files: example_test.go

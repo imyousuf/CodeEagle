@@ -1,0 +1,5 @@
+outline
+example.go: 3 results
+example.go:3-5 func Target(n int) int
+example.go:6 func helper(n int) int
+example.go:7 func Caller() int

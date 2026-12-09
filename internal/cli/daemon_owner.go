@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/imyousuf/CodeEagle/internal/cli/codeverbs"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/daemon/postings"
@@ -301,9 +302,122 @@ func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (da
 	case "wait":
 		return result, errors.New("generation waits require the p2-snapshot protocol handler")
 	default:
+		if verb, ok := codeverbs.Lookup(r.Operation); ok {
+			result.Payload, err = verb.Handle(codeverbs.WithView(ctx, repoPaths(cfg), r.Branch), store, r.Payload)
+			return result, err
+		}
 		return result, fmt.Errorf("unknown daemon operation %q", r.Operation)
 	}
 	return result, err
+}
+
+// dispatchCodeVerb keeps each multi-step verb in one owner snapshot, or one
+// directly leased snapshot when no daemon is running. CLI and MCP share it.
+func dispatchCodeVerb(ctx context.Context, cfg *config.Config, op string, payload json.RawMessage) (json.RawMessage, error) {
+	verb, ok := codeverbs.Lookup(op)
+	if !ok {
+		return nil, fmt.Errorf("unknown code verb %q", op)
+	}
+	selection := selectedLayerBranch(ctx)
+	if err := validateLayerBranch(selection); err != nil {
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, layerBranchKey{}, selection)
+	var request codeverbs.Request
+	if err := json.Unmarshal(payload, &request); err != nil {
+		return nil, err
+	}
+	fresh := request.Fresh
+	for attempt := 0; attempt < 3; attempt++ {
+		connect := daemon.ConnectOrReadLock
+		if fresh {
+			connect = daemon.ConnectOrLock
+		}
+		client, lease, err := connect(ctx, cfg.ResolveDBPath(dbPath))
+		if err != nil {
+			return nil, err
+		}
+		if client != nil {
+			view := ""
+			if roots := repoPaths(cfg); len(roots) > 0 {
+				view = roots[0]
+			}
+			reply, err := client.Call(ctx, daemon.Request{Operation: op, ViewRoot: view, Branch: selection, Fresh: request.Fresh, Payload: payload})
+			if err == nil && selection != "" && reply.Branch != selection {
+				return nil, fmt.Errorf("daemon does not support requested branch view")
+			}
+			return reply.Payload, err
+		}
+		if fresh {
+			copy := *cfg
+			copy.Graph.DBPath = lease.Path
+			quiet := func(string, ...any) {}
+			syncCtx := context.WithValue(context.WithValue(ctx, directLeaseKey{}, true), captureKey{}, &backgroundCapture{})
+			if err := RunSync(syncCtx, &copy, repoPaths(&copy), false, false, quiet, quiet); err != nil {
+				lease.Close()
+				return nil, err
+			}
+		}
+		store, _, err := openRawReadStore(cfg)
+		if err != nil {
+			lease.Close()
+			return nil, err
+		}
+		needed, err := needsLayerRead(ctx, store, cfg)
+		if err != nil {
+			store.Close()
+			lease.Close()
+			return nil, err
+		}
+		if needed && !fresh {
+			store.Close()
+			lease.Close()
+			fresh = true
+			continue
+		}
+		view, _, err := layerReadView(ctx, store, repoPaths(cfg))
+		if err != nil {
+			store.Close()
+			lease.Close()
+			return nil, err
+		}
+		var out json.RawMessage
+		err = view.Snapshot(ctx, func(snapshot context.Context) error {
+			var e error
+			out, e = verb.Handle(codeverbs.WithView(snapshot, repoPaths(cfg), selection), view, payload)
+			if e != nil {
+				return e
+			}
+			generation, e := view.Generation(snapshot)
+			if e != nil {
+				return e
+			}
+			root := cfg.ResolveDBPath(dbPath)
+			if paths := repoPaths(cfg); len(paths) > 0 {
+				root = paths[0]
+			}
+			root, e = filepath.Abs(root)
+			if e != nil {
+				return e
+			}
+			if p, e := filepath.EvalSymlinks(root); e == nil {
+				root = p
+			}
+			if selection != "" {
+				root += "#branch=" + selection
+			}
+			job, e := view.Job(snapshot, root)
+			if e != nil {
+				return e
+			}
+			out, e = codeverbs.Stamp(op, out, root, generation, job.PendingEmbeddings)
+			return e
+		})
+		store.Close()
+		lease.Close()
+		return out, err
+	}
+	return nil, fmt.Errorf("view changed during code verb acquisition; retry")
 }
 
 // ownerSyncStore is the RunSync seam: an owner returns a borrowed scoped view

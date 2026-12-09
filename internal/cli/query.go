@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/spf13/cobra"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
@@ -49,6 +50,7 @@ func newQueryCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("query nodes: %w", err)
 			}
+			nodes = search.CanonicalPackages(nodes)
 
 			out := cmd.OutOrStdout()
 			if len(nodes) == 0 {
