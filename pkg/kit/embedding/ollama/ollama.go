@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/embedding"
 )
@@ -29,16 +30,39 @@ const (
 const Name = "ollama"
 
 type provider struct {
-	baseURL  string
-	model    string
-	dims     int
-	client   *http.Client
-	docPfx   string
-	queryPfx string
+	baseURL   string
+	model     string
+	dims      int
+	client    *http.Client
+	docPfx    string
+	queryPfx  string
+	keepAlive *string
 }
 
 // Option configures the provider.
 type Option func(*provider)
+
+// WithKeepAlive controls how long Ollama keeps the model loaded after a request.
+// Zero unloads it immediately; a negative duration keeps it loaded indefinitely.
+// Without this option, Ollama chooses its default retention time.
+func WithKeepAlive(d time.Duration) Option {
+	return func(p *provider) {
+		value := d.String()
+		p.keepAlive = &value
+	}
+}
+
+// WarmUp loads an Ollama provider's model using an empty embed request, without
+// embedding text. Pass the provider returned by New, before adding wrappers.
+// The request uses its HTTP client and keep-alive option and respects ctx.
+func WarmUp(ctx context.Context, p embedding.Provider) error {
+	o, ok := p.(*provider)
+	if !ok || o == nil {
+		return fmt.Errorf("ollama warm-up requires a provider returned by ollama.New")
+	}
+	_, err := o.embed(ctx, []string{})
+	return err
+}
 
 // WithPrefixes replaces DocumentPrefix and QueryPrefix, which suit
 // nomic-embed-text and no other model. Pass empty strings to send texts as
@@ -85,8 +109,9 @@ func New(cfg embedding.Config, opts ...Option) (embedding.Provider, error) {
 
 // embedRequest is the request body for the Ollama /api/embed endpoint.
 type embedRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
+	Model     string   `json:"model"`
+	Input     []string `json:"input"`
+	KeepAlive *string  `json:"keep_alive,omitempty"`
 }
 
 // embedResponse is the response body from the Ollama /api/embed endpoint.
@@ -119,8 +144,9 @@ func (o *provider) EmbedQuery(ctx context.Context, text string) ([]float32, erro
 
 func (o *provider) embed(ctx context.Context, texts []string) ([][]float32, error) {
 	reqBody := embedRequest{
-		Model: o.model,
-		Input: texts,
+		Model:     o.model,
+		Input:     texts,
+		KeepAlive: o.keepAlive,
 	}
 	data, err := json.Marshal(reqBody)
 	if err != nil {
