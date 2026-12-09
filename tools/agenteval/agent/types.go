@@ -102,6 +102,7 @@ type Record struct {
 	Repo                string          `json:"repo"`
 	NumTurns            int             `json:"num_turns"`
 	ToolCalls           map[string]int  `json:"tool_calls"`
+	PermissionDenials   int             `json:"permission_denials,omitempty"`
 	ToolOutputChars     map[string]int  `json:"tool_output_chars"`
 	InputTokens         int64           `json:"input_tokens"`
 	CacheCreationTokens int64           `json:"cache_creation_tokens"`

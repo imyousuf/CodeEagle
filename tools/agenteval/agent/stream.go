@@ -94,13 +94,14 @@ func Parse(r io.Reader) (Record, error) {
 			continue
 		}
 		var e struct {
-			Type    string `json:"type"`
-			Subtype string `json:"subtype"`
-			Message struct {
+			Type       string          `json:"type"`
+			Subtype    string          `json:"subtype"`
+			RawMessage json.RawMessage `json:"message"`
+			Message    struct {
 				ID      string  `json:"id"`
 				Content []block `json:"content"`
 				Usage   Usage   `json:"usage"`
-			} `json:"message"`
+			} `json:"-"`
 			Result     string   `json:"result"`
 			IsError    bool     `json:"is_error"`
 			Errors     []string `json:"errors"`
@@ -111,6 +112,16 @@ func Parse(r io.Reader) (Record, error) {
 		}
 		if err := json.Unmarshal(s.Bytes(), &e); err != nil {
 			return out, fmt.Errorf("stream event: %w", err)
+		}
+		// Assistant and user events carry an object; system events such as
+		// permission_denied carry a plain string, which is not a message body.
+		if len(e.RawMessage) > 0 && e.RawMessage[0] == '{' {
+			if err := json.Unmarshal(e.RawMessage, &e.Message); err != nil {
+				return out, fmt.Errorf("stream event message: %w", err)
+			}
+		}
+		if e.Type == "system" && e.Subtype == "permission_denied" {
+			out.PermissionDenials++
 		}
 		switch e.Type {
 		case "assistant", "user":

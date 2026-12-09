@@ -55,3 +55,19 @@ func TestListsAndBashKinds(t *testing.T) {
 		}
 	}
 }
+
+// Claude Code reports a refused tool as a system event whose message is a
+// plain string; the parser must count it rather than fail the whole run.
+func TestParsePermissionDeniedSystemEvent(t *testing.T) {
+	stream := `{"type":"system","subtype":"init","session_id":"s","model":"m"}
+{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"t1","message":"This Bash command contains multiple operations."}
+{"type":"result","subtype":"success","result":"done","num_turns":2,"duration_ms":10,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":2}}
+`
+	r, err := Parse(strings.NewReader(stream))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if r.PermissionDenials != 1 {
+		t.Fatalf("PermissionDenials = %d, want 1", r.PermissionDenials)
+	}
+}
