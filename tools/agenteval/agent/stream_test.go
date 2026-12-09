@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 	"reflect"
 	"strings"
@@ -49,7 +50,7 @@ func TestListsAndBashKinds(t *testing.T) {
 	if !reflect.DeepEqual(got, []string{"a.go", "b.go"}) {
 		t.Fatal(got)
 	}
-	for _, tc := range []struct{ input, want string }{{`{"command":"git grep -n Handler"}`, "grep"}, {`{"command":"rg x; codeeagle sync"}`, "bash_other"}, {`{"command":"/bin/codeeagle callers Foo"}`, "codeeagle"}} {
+	for _, tc := range []struct{ input, want string }{{`{"command":"git grep -n Handler"}`, "grep"}, {`{"command":"rg x; codeeagle sync"}`, "codeeagle"}, {`{"command":"/bin/codeeagle callers Foo"}`, "codeeagle"}} {
 		if got := toolKind("Bash", []byte(tc.input)); got != tc.want {
 			t.Fatal(got)
 		}
@@ -69,5 +70,20 @@ func TestParsePermissionDeniedSystemEvent(t *testing.T) {
 	}
 	if r.PermissionDenials != 1 {
 		t.Fatalf("PermissionDenials = %d, want 1", r.PermissionDenials)
+	}
+}
+
+func TestToolKindChainedCommands(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"codeeagle callers X; echo ---; codeeagle def X": "codeeagle",
+		"codeeagle search \"mcp\" 2>&1 | head -80":       "codeeagle",
+		"sed -n 1,5p a.go; echo ---; grep -n X b.go":     "grep",
+		"cat -n a.go | head":                             "bash_other",
+		"git grep -n X":                                  "grep",
+	} {
+		in, _ := json.Marshal(map[string]string{"command": cmd})
+		if got := toolKind("Bash", in); got != want {
+			t.Errorf("toolKind(%q) = %q, want %q", cmd, got, want)
+		}
 	}
 }

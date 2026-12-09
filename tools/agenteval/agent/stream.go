@@ -24,19 +24,29 @@ func toolKind(name string, input json.RawMessage) string {
 	case "Bash":
 		var v struct{ Command string }
 		_ = json.Unmarshal(input, &v)
-		words := strings.Fields(v.Command)
-		if len(words) == 0 || strings.ContainsAny(v.Command, ";|&\n`$") {
-			return "bash_other"
-		}
-		switch filepath.Base(words[0]) {
-		case "codeeagle":
-			return "codeeagle"
-		case "rg", "grep":
-			return "grep"
-		case "git":
-			if len(words) > 1 && words[1] == "grep" {
-				return "grep"
+		// Agents chain several commands in one call ("codeeagle callers X;
+		// echo ---; codeeagle def X"). Classify by the commands each segment
+		// starts with: any codeeagle segment makes it a codeeagle call, else
+		// any grep segment a grep call.
+		kind := ""
+		for _, seg := range strings.FieldsFunc(v.Command, func(r rune) bool { return strings.ContainsRune(";|&\n", r) }) {
+			words := strings.Fields(seg)
+			if len(words) == 0 {
+				continue
 			}
+			switch filepath.Base(words[0]) {
+			case "codeeagle":
+				return "codeeagle"
+			case "rg", "grep":
+				kind = "grep"
+			case "git":
+				if len(words) > 1 && words[1] == "grep" {
+					kind = "grep"
+				}
+			}
+		}
+		if kind != "" {
+			return kind
 		}
 	}
 	if strings.HasPrefix(name, "mcp__codeeagle__") {
