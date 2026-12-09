@@ -1,0 +1,13 @@
+search helper: 27 matches in 14 symbols, 16 files
+example.go: Target:5, helper:8
+packages/p000/README.md:3
+packages/p001/ (7 files, 12 matches):
+  README.md:3
+  entry.py: top:1, f_entry:4
+  extra_000013.py: top:1, f_extra_000013:4
+  … +4 files (7 matches)
+packages/p002/ (7 files, 12 matches):
+  README.md:3
+  entry.ts: top:1, f_entry:3
+  extra_000014.ts: top:1, f_extra_000014:3
+  … +4 files (7 matches)

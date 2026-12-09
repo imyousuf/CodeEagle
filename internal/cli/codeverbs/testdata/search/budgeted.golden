@@ -1,0 +1,3 @@
+search return: 21 matches in 21 symbols, 19 files
+example.go: Target:5, helper:8, Caller:13
+… +18 more matches in 18 files (--budget 8000 or --in <dir>)

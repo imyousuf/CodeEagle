@@ -1,0 +1,3 @@
+search Target: 7 matches in 3 symbols, 2 files
+example.go: top:3, Target:4, Caller:11,12
+tests: 3 matches in 1 file (example_test.go)  --tests to list
