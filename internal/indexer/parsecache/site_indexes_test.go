@@ -141,11 +141,11 @@ func TestClassifiedUpgradeReparsesOnlyGoAtUnchangedHEAD(t *testing.T) {
 	for path, f := range files {
 		switch filepath.Ext(path) {
 		case ".go":
-			if f.ParserVersion != "go/classified-v2" {
+			if f.ParserVersion != parser.ClassifiedVersion(parser.LangGo) {
 				t.Fatalf("Go not upgraded: %+v", f)
 			}
 		case ".py":
-			if f.ParserVersion != "python/classified-v4" {
+			if f.ParserVersion != parser.ClassifiedVersion(parser.LangPython) {
 				t.Fatalf("Python version changed: %+v", f)
 			}
 		}

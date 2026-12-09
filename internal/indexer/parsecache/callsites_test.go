@@ -82,7 +82,7 @@ func TestPC2OnlyReparsesLegacyGo(t *testing.T) {
 			}
 		})
 	}
-	if parser.ClassifiedVersion(parser.LangGo) != "go/classified-v2" || parser.ClassifiedVersion(parser.LangPython) != "python/classified-v4" || parser.ClassifiedVersion(parser.LangTypeScript) != "typescript/classified-v3" {
+	if parser.ClassifiedVersion(parser.LangGo) != "go/classified-v3" || parser.ClassifiedVersion(parser.LangPython) != "python/classified-v4" || parser.ClassifiedVersion(parser.LangTypeScript) != "typescript/classified-v3" {
 		t.Fatal("Go bump invalidates unrelated languages")
 	}
 }

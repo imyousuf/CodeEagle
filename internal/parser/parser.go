@@ -90,7 +90,7 @@ func ClassifiedVersion(lang Language) string {
 }
 
 var classifiedVersions = map[Language]string{
-	LangGo: "2", LangPython: "4", LangTypeScript: "3", LangJavaScript: "1", LangJava: "1", LangHTML: "1", LangMarkdown: "1", LangMakefile: "1", LangShell: "1", LangTerraform: "1", LangYAML: "1", LangManifest: "3", LangRust: "1", LangCSharp: "1", LangRuby: "1",
+	LangGo: "3", LangPython: "4", LangTypeScript: "3", LangJavaScript: "1", LangJava: "1", LangHTML: "1", LangMarkdown: "1", LangMakefile: "1", LangShell: "1", LangTerraform: "1", LangYAML: "1", LangManifest: "3", LangRust: "1", LangCSharp: "1", LangRuby: "1",
 }
 
 // ClassifiedVersions returns an owned snapshot for manifest freshness checks.
