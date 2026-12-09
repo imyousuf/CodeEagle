@@ -32,6 +32,9 @@ type hashEntry struct {
 // it compares file modification times. The branch parameter controls which
 // branch state to use for git-aware sync tracking.
 func SyncFiles(ctx context.Context, idx *Indexer, paths []string, configDir string, full bool, branch string) error {
+	if err := idx.upgradeRepositoryIdentities(ctx, paths); err != nil {
+		return err
+	}
 	if idx.layerStore != nil {
 		allGit := len(paths) > 0
 		for _, path := range paths {

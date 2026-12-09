@@ -2,6 +2,7 @@ package gitutil
 
 import (
 	"context"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ func TestWorktreeIdentityAndScopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if main.ViewID != "root" {
+	if !strings.HasPrefix(main.ViewID, "root-") {
 		t.Fatal(main)
 	}
 	for i, path := range r.Worktrees {
@@ -85,7 +86,114 @@ func TestIdentityNewlinePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id.Root != odd || id.CommonDir != filepath.Join(odd, ".git") || id.ViewID != "root" {
+	if id.Root != odd || id.CommonDir != filepath.Join(odd, ".git") || !strings.HasPrefix(id.ViewID, "root-") {
 		t.Fatalf("ambiguous identity: %+v", id)
+	}
+}
+
+func portableGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := runGit(dir, args...)
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return out
+}
+
+func portableRepo(t *testing.T, label string) string {
+	t.Helper()
+	dir := t.TempDir()
+	portableGit(t, dir, "init", "-q", "-b", "main")
+	portableGit(t, dir, "config", "user.name", "Identity Test")
+	portableGit(t, dir, "config", "user.email", "identity@example.invalid")
+	portableGit(t, dir, "config", "commit.gpgsign", "false")
+	write(t, dir, "README", label+"\n")
+	commit(t, dir, "root")
+	return dir
+}
+
+func TestPortableRepositoryIdentityAcrossClones(t *testing.T) {
+	source := portableRepo(t, "first independent history")
+	write(t, source, "later.txt", "later\n")
+	commit(t, source, "later")
+	var ids []*Identity
+	for _, name := range []string{"clone-a", "clone-b"} {
+		parent := t.TempDir()
+		clone := filepath.Join(parent, name)
+		portableGit(t, parent, "clone", "-q", "--no-local", source, clone)
+		wt := filepath.Join(parent, "worktree")
+		portableGit(t, clone, "worktree", "add", "--detach", wt, "HEAD")
+		for _, path := range []string{clone, wt} {
+			id, err := ResolveIdentity(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(id.RepositoryID) != 24 || id.RepositoryIDSource != "root-commits" {
+				t.Fatalf("identity %+v", id)
+			}
+			ids = append(ids, id)
+			live, err := LiveWorktreeScopes(clone)
+			if err != nil || !live[id.DirtyScope()] {
+				t.Fatalf("live=%v err=%v", live, err)
+			}
+		}
+	}
+	views := map[string]bool{}
+	for _, id := range ids {
+		if id.RepositoryID != ids[0].RepositoryID {
+			t.Fatalf("clone identity differs: %+v", ids)
+		}
+		if views[id.DirtyScope()] {
+			t.Fatal("independent checkouts share dirty scope")
+		}
+		views[id.DirtyScope()] = true
+	}
+	other, err := ResolveIdentity(portableRepo(t, "second independent history"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.RepositoryID == ids[0].RepositoryID {
+		t.Fatal("unrelated histories share identity")
+	}
+}
+
+func TestShallowPortableIdentityFallback(t *testing.T) {
+	source := portableRepo(t, "shallow source")
+	write(t, source, "tip.txt", "tip\n")
+	commit(t, source, "tip")
+	origin := (&url.URL{Scheme: "file", Path: source}).String()
+	var prior string
+	for i := 0; i < 2; i++ {
+		parent := t.TempDir()
+		clone := filepath.Join(parent, "shallow")
+		portableGit(t, parent, "clone", "-q", "--depth=1", origin, clone)
+		id, err := ResolveIdentity(clone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id.RepositoryIDSource != "origin-url" {
+			t.Fatalf("shallow source %+v", id)
+		}
+		if prior != "" && prior != id.RepositoryID {
+			t.Fatal("shallow clones disagree")
+		}
+		prior = id.RepositoryID
+		portableGit(t, clone, "remote", "remove", "origin")
+		fallback, err := ResolveIdentity(clone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fallback.RepositoryIDSource != "git-common-dir" || fallback.RepositoryID != fallback.LegacyRepositoryID {
+			t.Fatalf("undocumented path fallback: %+v", fallback)
+		}
+	}
+}
+
+func TestOriginNormalization(t *testing.T) {
+	want := normalizedOrigin("git@EXAMPLE.com:team/project.git", "/unused")
+	for _, remote := range []string{"https://user:secret@example.com/team/project.git/", "ssh://git@example.com:22/team/project.git", "https://example.com:443/team/project"} {
+		if got := normalizedOrigin(remote, "/unused"); got != want {
+			t.Fatalf("%s normalized=%s want=%s", remote, got, want)
+		}
 	}
 }

@@ -303,6 +303,10 @@ func OpenReadWriteWithScopes(cfg *config.Config, repoPaths []string, dbPathOverr
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store: %w", err)
 	}
+	if err := store.UpgradeRepositoryIdentities(context.Background(), repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
+	}
 	if err := store.includeDirtyLayer(repoPaths); err != nil {
 		store.Close()
 		return nil, "", err
@@ -322,6 +326,9 @@ func OpenReadOnlyWithScopes(cfg *config.Config, repoPaths []string, dbPathOverri
 	}
 	current, read, err := gitutil.ResolveReadBranches(repoPaths)
 	if err != nil {
+		return nil, "", err
+	}
+	if err := ensureIdentityUpgrade(path, repoPaths); err != nil {
 		return nil, "", err
 	}
 	store, err := NewReadOnlyBranchStore(path, current, appendScopes(read, extra...))

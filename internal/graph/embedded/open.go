@@ -75,6 +75,9 @@ func OpenReadOnly(cfg *config.Config, repoPaths []string, dbPathOverride string)
 	if err != nil {
 		return nil, "", err
 	}
+	if err := ensureIdentityUpgrade(resolvedDBPath, repoPaths); err != nil {
+		return nil, "", err
+	}
 	store, err := NewReadOnlyBranchStore(resolvedDBPath, currentBranch, readBranches)
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store (read-only): %w", err)
@@ -104,6 +107,10 @@ func OpenReadWrite(cfg *config.Config, repoPaths []string, dbPathOverride string
 	store, err := NewBranchStore(resolvedDBPath, currentBranch, readBranches)
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store: %w", err)
+	}
+	if err := store.UpgradeRepositoryIdentities(context.Background(), repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
 	}
 	if err := store.includeDirtyLayer(repoPaths); err != nil {
 		store.Close()

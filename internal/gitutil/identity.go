@@ -4,16 +4,114 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
 // Identity separates the checkout to read from the repository it belongs to.
-// RepositoryID is a colon-free digest of the canonical common directory.
+// RepositoryID identifies shared Git history, independent of clone location.
+// ViewID deliberately remains machine-local to prevent dirty-layer leakage
+// between separate clones sharing the same downloaded main index.
 type Identity struct {
 	Root, CommonDir, GitDir, RepositoryID, ViewID, Branch string
+	RepositoryIDSource                                    string // root-commits, origin-url, or git-common-dir
+	LegacyRepositoryID                                    string // old canonical-common-directory hash
+}
+
+func identityDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return fmt.Sprintf("%x", sum[:12])
+}
+
+// LocalViewID names one checkout, not its portable main-index identity.
+func LocalViewID(common, gitDir string) string {
+	name := "root"
+	if gitDir != common {
+		name = filepath.Base(gitDir)
+	}
+	return name + "-" + identityDigest(gitDir)
+}
+
+// normalizedOrigin excludes credentials, transport spelling, default ports,
+// trailing slash and .git. Host names are case-insensitive; paths are not.
+// A file/local origin is only as portable as that configured path. With no
+// origin and no complete ancestry we explicitly retain the legacy path ID.
+func normalizedOrigin(origin, root string) string {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return ""
+	}
+	if !strings.Contains(origin, "://") && !filepath.IsAbs(origin) && !strings.HasPrefix(origin, ".") {
+		if host, p, ok := strings.Cut(origin, ":"); ok && !strings.Contains(host, "/") {
+			if _, h, ok := strings.Cut(host, "@"); ok {
+				host = h
+			}
+			origin = "ssh://" + host + "/" + p
+		}
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme == "file" || u.Scheme == "" {
+		p := u.Path
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(root, p)
+		}
+		return "file:" + filepath.ToSlash(filepath.Clean(p))
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	defaultPort := (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") || (u.Scheme == "ssh" && port == "22")
+	if port != "" && !defaultPort {
+		host = net.JoinHostPort(host, port)
+	}
+	p := strings.TrimSuffix(strings.TrimRight(u.EscapedPath(), "/"), ".git")
+	return host + "/" + strings.TrimLeft(p, "/")
+}
+
+func portableRepositoryID(ctx context.Context, root, common string) (string, string, error) {
+	shallow, err := os.ReadFile(filepath.Join(common, "shallow"))
+	if err != nil && !os.IsNotExist(err) {
+		return "", "", err
+	}
+	boundaries := map[string]bool{}
+	for _, oid := range strings.Fields(string(shallow)) {
+		boundaries[oid] = true
+	}
+	out, err := identityGit(ctx, root, "--no-replace-objects", "rev-list", "--max-parents=0", "HEAD")
+	if err != nil {
+		return "", "", err
+	}
+	roots := strings.Fields(out)
+	sort.Strings(roots)
+	complete := len(roots) > 0
+	for _, oid := range roots {
+		if boundaries[oid] {
+			complete = false
+		}
+	}
+	if complete {
+		return identityDigest("git-roots-v1\x00" + strings.Join(roots, "\x00")), "root-commits", nil
+	}
+	origin, err := identityGit(ctx, root, "config", "--get", "remote.origin.url")
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	if err == nil {
+		if key := normalizedOrigin(origin, root); key != "" {
+			return identityDigest("git-origin-v1\x00" + key), "origin-url", nil
+		}
+	}
+	return identityDigest(common), "git-common-dir", nil
 }
 
 func canonical(path string) (string, error) {
@@ -106,7 +204,10 @@ func ResolveIdentityContext(ctx context.Context, path string) (*Identity, error)
 	if strings.HasPrefix(branch, "@") || strings.ContainsAny(branch, ":\x00") {
 		return nil, fmt.Errorf("branch %q uses reserved scope syntax", branch)
 	}
-	sum := sha256.Sum256([]byte(common))
+	repositoryID, source, err := portableRepositoryID(ctx, root, common)
+	if err != nil {
+		return nil, err
+	}
 	view := "root"
 	if gd != common {
 		view = filepath.Base(gd)
@@ -114,7 +215,7 @@ func ResolveIdentityContext(ctx context.Context, path string) (*Identity, error)
 	if strings.ContainsAny(view, ":\x00") {
 		return nil, fmt.Errorf("worktree admin name %q cannot be a scope component", view)
 	}
-	return &Identity{Root: root, CommonDir: common, GitDir: gd, RepositoryID: fmt.Sprintf("%x", sum[:12]), ViewID: view, Branch: branch}, nil
+	return &Identity{Root: root, CommonDir: common, GitDir: gd, RepositoryID: repositoryID, RepositoryIDSource: source, LegacyRepositoryID: identityDigest(common), ViewID: LocalViewID(common, gd), Branch: branch}, nil
 }
 func (i *Identity) CommittedScope() string {
 	if i.Branch == "HEAD" {
@@ -182,8 +283,11 @@ func LiveWorktreeScopesContext(ctx context.Context, path string) (map[string]boo
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(common))
-	repositoryID := fmt.Sprintf("%x", sum[:12])
+	identity, err := ResolveIdentityContext(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	repositoryID := identity.RepositoryID
 	out, err := identityGit(ctx, path, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
@@ -224,10 +328,7 @@ func LiveWorktreeScopesContext(ctx context.Context, path string) (map[string]boo
 		if err != nil {
 			return nil, err
 		}
-		view := "root"
-		if gd != common {
-			view = filepath.Base(gd)
-		}
+		view := LocalViewID(common, gd)
 		id := Identity{RepositoryID: repositoryID, ViewID: view, Branch: "HEAD"}
 		live[id.DirtyScope()] = true
 		for _, field := range fields {

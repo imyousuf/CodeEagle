@@ -80,6 +80,9 @@ func (idx *Indexer) syncLayers(ctx context.Context, paths []string, configDir st
 		return err
 	}
 	for _, root := range paths {
+		if err := idx.upgradeIdentityState(state); err != nil {
+			return err
+		}
 		if err := idx.syncLayerRepository(ctx, root, state, full); err != nil {
 			return err
 		}
