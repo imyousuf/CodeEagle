@@ -93,7 +93,7 @@ func TestDequeueIgnoresCompletedJobs(t *testing.T) {
 // missing from JobTypes is enqueued and then never picked up -- the job sits
 // pending forever and the sync never finishes.
 func TestJobTypesCoversEveryConstant(t *testing.T) {
-	declared := []JobType{JobDocExtract, JobImageDescribe}
+	declared := []JobType{JobDocExtract, JobImageDescribe, JobServiceSummary, JobLLMLink, JobGlobalLink}
 	listed := JobTypes()
 
 	if len(listed) != len(declared) {

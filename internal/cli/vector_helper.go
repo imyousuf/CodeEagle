@@ -8,6 +8,7 @@ import (
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/embedding"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
@@ -35,6 +36,18 @@ func vectorDBPath(cfg *config.Config) string {
 // Returns nil, nil if no embedding provider is available.
 func openVectorStore(cfg *config.Config, store *embedded.BranchStore, branch string, logFn func(string, ...any)) (*vectorstore.VectorStore, error) {
 	if cfg.ConfigDir == "" {
+		return nil, nil
+	}
+	paths := repoPaths(cfg)
+	if branch == embedded.MeetingScope || branch == embedded.RelationScope {
+		// Shared enrichment uses the primary code namespace's metadata.
+		branch = gitutil.DetectBranch(paths)
+	}
+	if len(paths) > 0 {
+		if !defaultModelScope(paths, branch) {
+			return nil, nil
+		}
+	} else if branch != "main" && branch != "default" {
 		return nil, nil
 	}
 
@@ -71,6 +84,9 @@ func openVectorStore(cfg *config.Config, store *embedded.BranchStore, branch str
 // store is the view the vector store reads; changedFiles are the graph paths
 // this sync re-indexed.
 func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool, store graph.Store, changedFiles []string, logFn func(string, ...any)) error {
+	return syncVectorIndexContext(context.Background(), vs, cfg, full, store, changedFiles, logFn)
+}
+func syncVectorIndexContext(ctx context.Context, vs *vectorstore.VectorStore, cfg *config.Config, full bool, store graph.Store, changedFiles []string, logFn func(string, ...any)) error {
 	if vs == nil {
 		return nil
 	}
@@ -95,7 +111,7 @@ func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool,
 		} else {
 			logFn("[vector] Building vector index from graph...")
 		}
-		if err := vs.Rebuild(ctx2()); err != nil {
+		if err := vs.Rebuild(ctx); err != nil {
 			return fmt.Errorf("rebuild vector index: %w", err)
 		}
 		if err := vs.Save(); err != nil {
@@ -105,23 +121,32 @@ func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool,
 		return nil
 	}
 
-	// Incremental. A changed file's nodes keep their IDs but not their text,
-	// so their vectors are dropped; the reconcile then embeds them along with
-	// anything else the index lacks, newest first and within the backfill
-	// limit, and drops the vectors of nodes that are gone.
-	ctx := ctx2()
+	// Compare changed nodes' embedded text before any eviction. Node IDs are
+	// stable across body-only edits, so source changes need not change vectors.
+	var changed []*graph.Node
 	if store != nil {
 		for _, path := range changedFiles {
 			nodes, err := store.QueryNodes(ctx, graph.NodeFilter{FilePath: path})
 			if err != nil {
-				continue
+				return err
 			}
-			for _, n := range nodes {
-				_ = vs.RemoveNode(ctx, n.ID)
-			}
+			changed = append(changed, nodes...)
 		}
 	}
-	added, removed, err := vs.Reconcile(ctx, cfg.Vector.BackfillLimit)
+	added, removed, err := vs.ReconcileChanges(ctx, changed, nil, cfg.Vector.BackfillLimit)
+	if err != nil {
+		return fmt.Errorf("update changed vectors: %w", err)
+	}
+	remaining := max(cfg.Vector.BackfillLimit, 0)
+	if remaining > 0 {
+		remaining -= added
+		if remaining <= 0 {
+			remaining = -1
+		}
+	}
+	more, dropped, err := reconcileRemoved(ctx, vs, remaining, changedFiles)
+	added += more
+	removed += dropped
 	if err != nil {
 		return fmt.Errorf("update vector index: %w", err)
 	}
@@ -130,29 +155,43 @@ func syncVectorIndex(vs *vectorstore.VectorStore, cfg *config.Config, full bool,
 	} else if verbose && logFn != nil {
 		logFn("[vector] Index up to date (%d vectors), saving...", vs.Len())
 	}
-	if err := vs.Save(); err != nil {
-		return fmt.Errorf("save vector index: %w", err)
+	if vs.Dirty() {
+		if err := vs.Save(); err != nil {
+			return fmt.Errorf("save vector index: %w", err)
+		}
 	}
 
 	return nil
 }
 
-// embedMissingMeetings embeds the meeting nodes the vector index lacks, after
-// a meetings run. It is best effort: if the index is held by another process,
-// does not exist yet or needs rebuilding, it does nothing and the next code
-// sync catches up. It never removes anything, because the meetings store sees
-// only meetings and everything else would look deleted to it.
-func embedMissingMeetings(cfg *config.Config, store *embedded.BranchStore, branch string, out io.Writer) {
-	vs, err := openVectorStore(cfg, store, branch, nil)
+// reconcileRemoved is the temporary correctness fallback while the indexer
+// exposes changed paths but no deleted-node journal. This includes deletion-
+// only syncs and newly linked/shared nodes. Replace this one boundary with the
+// removed-ID set once it is available; full gaps then belong to background work.
+func reconcileRemoved(ctx context.Context, vs *vectorstore.VectorStore, limit int, _ []string) (int, int, error) {
+	if limit < 0 {
+		removed, err := vs.PruneMissing(ctx)
+		return 0, removed, err
+	}
+	return vs.Reconcile(ctx, limit)
+}
+
+// embedMissingMeetingsContext embeds the meeting nodes the vector index lacks,
+// after a meetings run. It is best effort: if the index is held by another
+// process, does not exist yet or needs rebuilding, it does nothing and the
+// next code sync catches up. It never removes anything, because the meetings
+// store sees only meetings and everything else would look deleted to it.
+func embedMissingMeetingsContext(ctx context.Context, cfg *config.Config, store *embedded.BranchStore, branch string, out io.Writer) {
+	vs, closeVectors, err := commandVectors(ctx, cfg, store, branch, true, nil)
+	defer closeVectors()
 	if err != nil || vs == nil {
 		return
 	}
-	defer vs.Close()
 	if loaded, err := vs.Load(); err != nil || !loaded || vs.NeedsReindex() {
 		return
 	}
 	types := append(graph.MeetingNodeTypes(), graph.NodeTopic)
-	n, err := vs.EmbedMissing(ctx2(), cfg.Vector.BackfillLimit, types...)
+	n, err := vs.EmbedMissing(ctx, cfg.Vector.BackfillLimit, types...)
 	if err != nil {
 		fmt.Fprintf(out, "\nNote: could not embed new meetings for search by meaning: %v\n", err)
 		return
@@ -208,9 +247,4 @@ func openReadOnlyVectorStore(cfg *config.Config, store *embedded.BranchStore, br
 func openAgentVectorStore(cfg *config.Config, store *embedded.BranchStore, branch string) *vectorstore.VectorStore {
 	vs, _ := vectorstore.OpenReadOnlyWithLoad(cfg, store, branch)
 	return vs
-}
-
-// ctx2 returns a background context. Named to avoid conflict with existing ctx() in sync.go.
-func ctx2() context.Context {
-	return context.Background()
 }

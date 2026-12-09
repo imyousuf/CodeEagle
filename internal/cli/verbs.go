@@ -7,13 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,21 +27,22 @@ import (
 
 // verbs serves find, brief and show, for the commands and for MCP.
 //
-// A call holds the graph open only while it runs. A read-only Badger handle
-// takes a shared lock that keeps every writer out while it is open, so a
-// handle kept for an agent's whole session would stop the worker syncing
-// until the session ended, and the briefs could never be brought up to date
-// under it. The library over the graph is kept between calls and reloaded
-// when the database has changed; the vector index is loaded once and
-// detached from its database for the same reason.
+// Calls use the daemon when it owns the database. Direct fallback holds the
+// ownership lock only for the call. Each call has its own mutable state;
+// only immutable library data is cached between calls.
 type verbs struct {
 	cfg *config.Config
 
-	mu      sync.Mutex
-	stamp   time.Time
-	lib     *relations.Library
-	vs      *vectorstore.VectorStore
-	vsTried bool
+	cache      atomic.Pointer[verbCache]
+	local      bool
+	cachedOnly bool
+	injected   *embedded.BranchStore
+	searcher   search.VectorSearcher
+	stamp      time.Time
+	viewKey    string
+	lib        *relations.Library
+	vs         *vectorstore.VectorStore
+	vsTried    bool
 	// store is open for the duration of a call, and nil between calls or
 	// when a sync holds the database; branch is the branch it reads.
 	store  *embedded.BranchStore
@@ -53,8 +53,6 @@ func newVerbs(cfg *config.Config) *verbs { return &verbs{cfg: cfg} }
 
 // Close releases what is open.
 func (v *verbs) Close() {
-	v.mu.Lock()
-	defer v.mu.Unlock()
 	if v.vs != nil {
 		v.vs.Close()
 		v.vs = nil
@@ -62,47 +60,41 @@ func (v *verbs) Close() {
 	v.lib = nil
 }
 
-// dbStamp is the newest modification time of any file in the database
-// directory: a write anywhere in it, flushed or not, moves it.
-// librarySnapshotFile is the library snapshot, in the configuration
-// directory beside the databases.
-const librarySnapshotFile = "library.snap"
-
-func (v *verbs) dbStamp() time.Time {
-	dir := v.cfg.ResolveDBPath(dbPath)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return time.Time{}
-	}
-	var newest time.Time
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.ModTime().After(newest) {
-			newest = info.ModTime()
-		}
-	}
-	return newest
-}
-
 // begin opens the graph for one call and brings the library up to date with
-// it. The returned function closes the graph again. Calls are serialized.
+// it. The returned function closes the graph again. The receiver belongs to
+// this call, so concurrent callers do not share its handle or library state.
 //
 // When a sync holds the database, the call goes ahead on the library last
 // read, with no store: briefs and evidence can still be shown, a little
 // behind, but nothing can be searched.
 func (v *verbs) begin(ctx context.Context) (*relations.Library, func(), error) {
-	v.mu.Lock()
+	if v.cachedOnly {
+		if v.lib == nil {
+			return nil, nil, embedded.ErrBusy
+		}
+		return v.lib, func() {}, nil
+	}
+	if v.injected != nil {
+		resolve := func(path string) string { return indexer.ResolveAbsPath(path, repoPaths(v.cfg)) }
+		lib, err := relations.LoadLibrary(ctx, v.injected, resolve)
+		if err != nil {
+			return nil, nil, err
+		}
+		v.lib, v.store = lib, v.injected
+		lib.Speakers = relations.NewStoreSpeakers(ctx, v.store)
+		return lib, func() {}, nil
+	}
 	var branch string
 	store, err := embedded.OpenWaiting(func() (*embedded.BranchStore, error) {
-		s, b, err := openReadOnlyBranchStore(v.cfg)
+		s, b, err := openRawReadStore(v.cfg)
 		branch = b
 		return s, err
 	})
 	if err != nil {
 		if errors.Is(err, embedded.ErrBusy) && v.lib != nil {
 			v.lib.Speakers = nil
-			return v.lib, v.mu.Unlock, nil
+			return v.lib, func() {}, nil
 		}
-		v.mu.Unlock()
 		return nil, nil, err
 	}
 	release := func() {
@@ -111,14 +103,18 @@ func (v *verbs) begin(ctx context.Context) (*relations.Library, func(), error) {
 			v.lib.Store, v.lib.Speakers = nil, nil
 		}
 		store.Close()
-		v.mu.Unlock()
 	}
-	if stamp := v.dbStamp(); v.lib == nil || stamp.After(v.stamp) {
+	viewKey, stamp, err := libraryViewKey(ctx, store, v.cfg.ResolveDBPath(dbPath))
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	if v.lib == nil || viewKey != v.viewKey || !stamp.Equal(v.stamp) {
 		roots := repoPaths(v.cfg)
 		resolve := func(p string) string { return indexer.ResolveAbsPath(p, roots) }
 		// A process that starts on an unchanged database reads the library
 		// from the snapshot the last one left, rather than every document.
-		snap := filepath.Join(v.cfg.ConfigDir, librarySnapshotFile)
+		snap := filepath.Join(v.cfg.ConfigDir, "library."+viewKey+".snap")
 		lib, ok := relations.LoadSnapshot(snap, stamp)
 		if ok {
 			lib.Resolve = resolve
@@ -133,6 +129,7 @@ func (v *verbs) begin(ctx context.Context) (*relations.Library, func(), error) {
 			}
 		}
 		v.lib, v.stamp = lib, stamp
+		v.viewKey = viewKey
 	}
 	v.store = store
 	v.lib.Store = store
@@ -149,6 +146,9 @@ func (v *verbs) begin(ctx context.Context) (*relations.Library, func(), error) {
 // attachVectors loads the vector index on first use, detached from its
 // database, and points it at this call's graph.
 func (v *verbs) attachVectors(store *embedded.BranchStore, branch string) {
+	if v.searcher != nil {
+		return
+	}
 	if v.vs != nil {
 		v.vs.UseGraph(store)
 		return
@@ -177,6 +177,9 @@ func (v *verbs) attachVectors(store *embedded.BranchStore, branch string) {
 
 // vectors is the index to search during a call, or none.
 func (v *verbs) vectors() search.VectorSearcher {
+	if v.searcher != nil {
+		return v.searcher
+	}
 	if v.vs == nil {
 		return noVectors{}
 	}
@@ -326,6 +329,9 @@ func (v *verbs) findings(ctx context.Context, lib *relations.Library, query stri
 
 // Find renders the folded hits for a query, one line each.
 func (v *verbs) Find(ctx context.Context, query string) (string, error) {
+	if !v.local {
+		return v.dispatch(ctx, verbRequest{Method: "find", Target: query})
+	}
 	lib, done, err := v.begin(ctx)
 	if err != nil {
 		return "", err
@@ -355,6 +361,9 @@ const clearMargin = 0.05
 // document or meeting, or words that clearly name one. When words match
 // several, it lists them instead, in the same call.
 func (v *verbs) Brief(ctx context.Context, arg string, budget int, since string) (string, error) {
+	if !v.local {
+		return v.dispatch(ctx, verbRequest{Method: "brief", Target: arg, Budget: budget, Since: since})
+	}
 	return v.brief(ctx, arg, budget, func(lib *relations.Library, rel *relations.Relation, budget int) (string, error) {
 		return v.renderBrief(lib, rel, budget, since)
 	})
@@ -365,6 +374,9 @@ func (v *verbs) Brief(ctx context.Context, arg string, budget int, since string)
 // the document, and its freshness. Words that match several things, or a
 // meeting, still answer in text.
 func (v *verbs) BriefJSON(ctx context.Context, arg string) (string, error) {
+	if !v.local {
+		return v.dispatch(ctx, verbRequest{Method: "brief_json", Target: arg})
+	}
 	return v.brief(ctx, arg, relations.DefaultBriefBudget, func(lib *relations.Library, rel *relations.Relation, _ int) (string, error) {
 		return briefJSON(lib, rel)
 	})
@@ -374,6 +386,14 @@ func (v *verbs) BriefJSON(ctx context.Context, arg string) (string, error) {
 // line, in the form BriefJSON gives one: an export for programs, read in
 // one pass rather than one process per relation.
 func (v *verbs) AllBriefsJSON(ctx context.Context, w io.Writer) error {
+	if !v.local {
+		out, err := v.dispatch(ctx, verbRequest{Method: "all_briefs"})
+		if err != nil {
+			return err
+		}
+		_, err = io.WriteString(w, out)
+		return err
+	}
 	lib, done, err := v.begin(ctx)
 	if err != nil {
 		return err
@@ -585,6 +605,9 @@ const maxShowNodeChars = 1500
 // Show expands an evidence ID, or a node ID prefix, to its source text,
 // bounded so it never costs a whole file.
 func (v *verbs) Show(ctx context.Context, arg string, from int) (string, error) {
+	if !v.local {
+		return v.dispatch(ctx, verbRequest{Method: "show", Target: arg, From: from})
+	}
 	lib, done, err := v.begin(ctx)
 	if err != nil {
 		return "", err

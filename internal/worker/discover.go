@@ -5,13 +5,9 @@
 // project's configuration and from its root, because both decide which graph
 // is written and how paths are recorded. The worker therefore discovers
 // projects from the global registry, watches the directories each one actually
-// indexes, and shells out to `codeeagle sync` in the right place.
-//
-// Shelling out rather than syncing in-process is deliberate. A sync opens a
-// BadgerDB, may talk to a model for minutes, and can fail; running it in the
-// supervisor would let one project's problem take down the watching of every
-// other. A subprocess also inherits the ordinary configuration path, so the
-// worker never has to reimplement config resolution.
+// indexes. The CLI installs an in-process runner with owner-held database
+// handles and explicit per-project configuration. The runner recovers panics
+// and reports them to the supervisor as job failures.
 package worker
 
 import (
@@ -37,7 +33,8 @@ type Project struct {
 	// Repos are the directories this project indexes, absolute and cleaned.
 	// These, not Root, are what the worker watches: a project's root may hold
 	// far more than it indexes, and the home project is exactly that case.
-	Repos []string
+	Repos     []string
+	worktrees map[string]string // live root -> configured repository root
 	// TranscriptDirs are the directories holding meeting recordings, from
 	// transcripts.sessions_dir. They are kept apart from Repos because a
 	// change in one means `meetings sync` and a change in the other means
@@ -68,8 +65,8 @@ type Skipped struct {
 // references, so loading every project's config merely to learn which
 // directories to watch would run each project's credential commands at
 // startup -- slow, and a locked keyring would turn a watchable project into a
-// startup failure. The sync subprocess loads the real configuration itself,
-// in its own working directory, where those commands belong.
+// startup failure. Discovery stays credential-free; the CLI loads each
+// selected owner's full configuration separately with an explicit root.
 type narrowConfig struct {
 	Repositories []struct {
 		Path    string   `yaml:"path"`

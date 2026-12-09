@@ -3,21 +3,24 @@ package cli
 import (
 	"context"
 	"fmt"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/imyousuf/CodeEagle/internal/cli/timings"
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
 	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
-	"github.com/imyousuf/CodeEagle/pkg/llm"
 
 	// Register LLM and embedding providers so their init() functions run.
 	"github.com/imyousuf/CodeEagle/internal/docs"
@@ -47,7 +50,15 @@ import (
 type SyncOption func(*syncOptions)
 
 type syncOptions struct {
-	showProgress bool
+	afterCodeSync func(context.Context, *config.Config, *embedded.BranchStore) error
+	showProgress  bool
+	showTimings   bool
+	timingsErr    io.Writer
+}
+
+// WithTimings prints wall times for every sync phase through logFn.
+func WithTimings() SyncOption {
+	return func(o *syncOptions) { o.showTimings = true }
 }
 
 // WithProgress enables progress reporting during sync.
@@ -55,25 +66,64 @@ func WithProgress() SyncOption {
 	return func(o *syncOptions) { o.showProgress = true }
 }
 
-// RunSync performs the full sync pipeline: auto-import, parse, index, summarize,
+// RunSync performs the full sync pipeline: auto-import, parse, index, queue summaries,
 // link, vector-index, cleanup, and stats. It is called by both the CLI command
 // and the desktop app's sync handler.
 //
 // warnFn receives non-fatal warnings (e.g., provider detection failures).
 // logFn receives progress messages.
-func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, verboseMode bool, logFn func(format string, args ...any), warnFn func(format string, args ...any), opts ...SyncOption) error {
+func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, verboseMode bool, logFn func(format string, args ...any), warnFn func(format string, args ...any), opts ...SyncOption) (syncErr error) {
+	if mixedLayerRoots(paths) {
+		return syncMixedRoots(cmdCtx, cfg, paths, full, verboseMode, logFn, warnFn, opts...)
+	}
+	var sopts syncOptions
+	for _, o := range opts {
+		o(&sopts)
+	}
+	jsonTimings := os.Getenv("CODEEAGLE_TIMINGS_JSON") == "1"
+	var timer *timings.Recorder
+	if sopts.showTimings || jsonTimings {
+		timer = timings.New()
+		// Register first so reports include deferred resource closes and are
+		// emitted even when opening the store or indexing fails.
+		defer func() {
+			report := timer.Finish(syncErr == nil)
+			if sopts.showTimings {
+				logFn("%s", report.Table())
+			}
+			if jsonTimings {
+				w := sopts.timingsErr
+				if w == nil {
+					w = os.Stderr
+				}
+				// Reporting must not change the outcome of the sync.
+				_ = report.WriteJSON(w)
+			}
+		}()
+	}
 	// Open read-write store, waiting out a reader such as an agent's query:
 	// readers hold the database only while they run.
-	var currentBranch string
-	store, err := embedded.OpenWaiting(func() (*embedded.BranchStore, error) {
-		s, b, err := embedded.OpenReadWrite(cfg, paths, "")
-		currentBranch = b
-		return s, err
-	})
+	store, currentBranch, err := syncStore(cmdCtx, cfg, paths)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	layeredSync := layerSyncEnabled(paths)
+	if layeredSync {
+		store = store.PhysicalView(currentBranch, []string{currentBranch, embedded.MeetingScope, embedded.RelationScope})
+	}
+	// Share the existing queue handle across linker/enrichment stages. Direct
+	// sync otherwise opens and closes the same Badger DB several times; the
+	// daemon already holds this lease for its lifetime.
+	primarySync := defaultModelScope(paths, currentBranch)
+	cmdCtx = context.WithValue(cmdCtx, summaryPrimaryKey{}, primarySync)
+	if primarySync {
+		queueLease, e := queue.Open(filepath.Join(cfg.ConfigDir, "queue.db"))
+		if e != nil {
+			return e
+		}
+		defer queueLease.Close()
+	}
 
 	// Auto-import if .CodeEagle.conf is available.
 	if cfg.ProjectConf != nil && cfg.ProjectConfDir != "" {
@@ -138,24 +188,6 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		Includes:        cfg.RepositoryIncludes(),
 	}
 
-	// Create LLM client if auto-summarize or auto-link is enabled.
-	var llmClient llm.Client
-	if cfg.Agents.AutoSummarize || cfg.Agents.AutoLink {
-		c, err := createLLMClient(cfg)
-		if err != nil {
-			warnFn("Warning: LLM client creation failed: %v", err)
-		} else {
-			llmClient = c
-			defer llmClient.Close()
-		}
-	}
-
-	// Apply options.
-	var sopts syncOptions
-	for _, o := range opts {
-		o(&sopts)
-	}
-
 	// Determine non-git roots for basename-prefixed paths.
 	nonGitRoots := make(map[string]bool)
 	for _, p := range paths {
@@ -164,13 +196,25 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		}
 	}
 
+	// Capture parser evidence before any file replacement or deletion.
+	var linkChanges *linker.Changes
+	var indexGraph graph.Store = store
+	if primarySync && !layeredSync {
+		linkChanges = linker.CaptureChanges(store)
+		indexGraph = linkChanges
+	}
+	cardChanges := summaries.Capture(indexGraph, paths)
+	if layeredSync {
+		cardChanges = summaries.Capture(layerCaptureStore{store}, paths)
+	}
+	indexGraph = cardChanges
 	// Create indexer.
-	idx := indexer.NewIndexer(indexer.IndexerConfig{
+	indexConfig := indexer.IndexerConfig{
 		// A document that is also a transcript is marked as one, so meeting
 		// indexing can find it later and additionally extract who spoke and
 		// what was agreed. It stays in the documents index either way.
 		MarkTranscripts: cfg.Transcripts.Enabled,
-		GraphStore:      store,
+		GraphStore:      indexGraph,
 		ParserRegistry:  registry,
 		WatcherConfig:   wcfg,
 		RepoRoots:       paths,
@@ -178,9 +222,13 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		Verbose:         verboseMode,
 		ShowProgress:    sopts.showProgress,
 		Logger:          logFn,
-		LLMClient:       llmClient,
-		AutoSummarize:   cfg.Agents.AutoSummarize,
-	})
+	}
+	if layeredSync {
+		if err := configureLayerSync(cmdCtx, cfg, store, cardChanges, &indexConfig); err != nil {
+			return err
+		}
+	}
+	idx := indexer.NewIndexer(indexConfig)
 
 	mode := "incremental"
 	if full {
@@ -188,61 +236,110 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 	logFn("Syncing (%s) on branch %q...", mode, currentBranch)
 
+	timer.Start("index")
 	if err := indexer.SyncFiles(cmdCtx, idx, paths, cfg.ConfigDir, full, currentBranch); err != nil {
+		timer.Start("")
 		return fmt.Errorf("sync: %w", err)
 	}
 
-	// Run LLM summarization if enabled, but only when files actually changed.
-	if idx.HasChanges() {
-		idx.RunSummarization(cmdCtx)
-	} else if verboseMode {
-		logFn("No files changed, skipping LLM summarization.")
-	}
-
-	// Run cross-service linker on full sync or when files changed.
-	if idx.HasChanges() || full {
-		var linkerLLM llm.Client
-		if cfg.Agents.AutoLink {
-			linkerLLM = llmClient
+	// Publish deterministic code links before completing the code job.
+	timer.Start("linker")
+	if linkChanges != nil && (len(linkChanges.Paths()) > 0 || full) {
+		lnk := linker.NewLinker(store, nil, logFn, verboseMode)
+		sources, err := linkChanges.Sources(cmdCtx)
+		if err == nil {
+			err = lnk.RunScoped(cmdCtx, sources)
 		}
-		lnk := linker.NewLinker(store, linkerLLM, logFn, verboseMode)
-		if err := lnk.RunAll(cmdCtx); err != nil {
-			warnFn("Warning: linker failed: %v", err)
+		if err != nil {
+			if cmdCtx.Value(captureKey{}) != nil {
+				return fmt.Errorf("linker: %w", err)
+			}
+			logFn("Warning: linker failed: %v", err)
+		}
+		if cmdCtx.Value(captureKey{}) == nil {
+			qs, err := queue.Open(filepath.Join(cfg.ConfigDir, "queue.db"))
+			if err != nil {
+				return err
+			}
+			err = qs.QueueGlobalLink(currentBranch)
+			closeErr := qs.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
 		}
 	}
-
-	// Queue-based enrichment for documents/images not yet processed.
-	if idx.HasChanges() || full {
-		if qErr := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); qErr != nil {
-			warnFn("Warning: queue enrichment: %v", qErr)
-		}
+	timer.Start("summarize")
+	cardPaths, err := cardChanges.CardPaths(cmdCtx)
+	if err != nil {
+		return err
 	}
-
-	// Run vector indexing if an embedding provider is available.
-	if verboseMode {
-		logFn("[vector] Detecting embedding provider...")
-	}
-	vecGraph := vectorGraphView(store)
-	vs, vecErr := openVectorStore(cfg, vecGraph, currentBranch, logFn)
-	if vecErr != nil {
-		warnFn("Warning: vector store: %v", vecErr)
-	}
-	if vs != nil {
-		defer vs.Close()
-		if err := syncVectorIndex(vs, cfg, full, vecGraph, idx.ChangedFiles(), logFn); err != nil {
-			warnFn("Warning: vector indexing failed: %v", err)
-		}
-		// Relate what changed to what was discussed, now that both can be
-		// found by meaning.
-		autoRelations(cmdCtx, cfg, store, paths, vs, logFn, warnFn)
+	var cardErr error
+	if layeredSync && !primarySync {
+		// Branch package cards come from the layer's parser artifacts.
+	} else if full {
+		cardErr = publishPackageCards(cmdCtx, cfg, store, paths, cardChanges.Old, false, "")
 	} else {
-		// Without vectors nothing is judged, but documents still get
-		// their briefs.
-		autoRelations(cmdCtx, cfg, store, paths, nil, logFn, warnFn)
+		cardErr = publishPackageCards(cmdCtx, cfg, store, paths, cardChanges.Old, false, "", cardPaths, cardChanges.ImporterPaths(), cardChanges.StablePaths())
+	}
+	if cardErr != nil {
+		return cardErr
+	}
+	if sopts.afterCodeSync != nil {
+		if err := sopts.afterCodeSync(cmdCtx, cfg, store); err != nil {
+			return err
+		}
+	}
+	if cmdCtx.Value(captureKey{}) != nil {
+		if err := captureBackground(cmdCtx, cfg, store, idx.ChangedFiles(), full); err != nil {
+			return err
+		}
+	} else {
+		timer.Start("summarize")
+		if err := queueModelWork(cmdCtx, cfg, store, paths, cardChanges.ChangedPaths()); err != nil {
+			warnFn("Warning: queue model enrichment: %v", err)
+		}
+		timer.Start("enrichment")
+		if (idx.HasChanges() || full) && primarySync {
+			var process []bool
+			if layeredSync {
+				// A missing provider must not turn a git code sync into a
+				// synchronous queue drain. The daemon/background lane (or an
+				// explicit queue run) owns this work. Preserve the legacy
+				// non-git extraction path and its output.
+				process = []bool{false}
+			}
+			if err := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn, process...); err != nil {
+				warnFn("Warning: queue enrichment: %v", err)
+			}
+		}
+		timer.Start("vectors")
+		if verboseMode {
+			logFn("[vector] Detecting embedding provider...")
+		}
+		vecGraph := vectorGraphView(store)
+		vs, closeVectors, vecErr := commandVectors(cmdCtx, cfg, vecGraph, currentBranch, true, logFn)
+		defer closeVectors()
+		if vecErr != nil {
+			warnFn("Warning: vector store: %v", vecErr)
+		}
+		if vs != nil {
+			if err := syncVectorIndex(vs, cfg, full, vecGraph, idx.ChangedFiles(), logFn); err != nil {
+				warnFn("Warning: vector indexing failed: %v", err)
+			}
+			timer.Start("relations")
+			autoRelations(cmdCtx, cfg, store, paths, vs, logFn, warnFn)
+		} else {
+			timer.Start("relations")
+			autoRelations(cmdCtx, cfg, store, paths, nil, logFn, warnFn)
+		}
 	}
 
 	// Cleanup stale branches.
-	if len(cfg.Repositories) > 0 {
+	timer.Start("cleanup")
+	if len(cfg.Repositories) > 0 && !layeredSync {
 		statePath := cfg.ConfigDir + "/" + "sync.state"
 		state, err := indexer.LoadSyncState(statePath)
 		if err == nil {
@@ -254,22 +351,40 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	}
 
 	// Print stats.
+	timer.Start("stats")
 	stats := idx.Stats()
-	logFn("Sync complete: %d files indexed, %d nodes, %d edges",
-		stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal)
+	// Totals need a scan of the whole graph, so the sync no longer counts
+	// them; `codeeagle status` reports them.
+	if stats.NodesTotal >= 0 && stats.EdgesTotal >= 0 {
+		logFn("Sync complete: %d files indexed, %d nodes, %d edges",
+			stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal)
+	} else {
+		logFn("Sync complete: %d files indexed", stats.FilesIndexed)
+	}
 	if len(stats.Errors) > 0 {
 		logFn("  Errors: %d", len(stats.Errors))
+		if capture, ok := cmdCtx.Value(captureKey{}).(*backgroundCapture); ok {
+			// Indexer diagnostics start with the attempted file path. The
+			// retry ledger owns retrying these files; they do not prevent
+			// publishing or reading the rest of this job's code graph.
+			for _, diagnostic := range stats.Errors {
+				path, message, _ := strings.Cut(diagnostic, ": ")
+				capture.result.FileErrors = append(capture.result.FileErrors, daemon.FileError{Path: path, Message: message})
+			}
+		}
 	}
+	timer.Start("")
 
 	return nil
 }
 
-func newSyncCmd() *cobra.Command {
+func newSyncCmd(extraOptions ...SyncOption) *cobra.Command {
 	var full bool
 	var exportGraph bool
 	var importGraph bool
 	var branch string
 	var showProgress bool
+	var showTimings bool
 
 	cmd := &cobra.Command{
 		Use:   "sync",
@@ -286,7 +401,7 @@ target branch for import.
 Use --faces-only to skip all indexing and only run face detection on
 already-indexed images. Use --force with --faces-only to re-scan all images.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -314,7 +429,11 @@ already-indexed images. Use --force with --faces-only to re-scan all images.`,
 
 			// Normal sync — delegate to RunSync.
 			paths := repoPaths(cfg)
-			var syncOpts []SyncOption
+			syncOpts := []SyncOption{func(o *syncOptions) { o.timingsErr = errOut }}
+			syncOpts = append(syncOpts, extraOptions...)
+			if showTimings {
+				syncOpts = append(syncOpts, WithTimings())
+			}
 			if showProgress {
 				syncOpts = append(syncOpts, WithProgress())
 			}
@@ -324,11 +443,12 @@ already-indexed images. Use --force with --faces-only to re-scan all images.`,
 
 	cmd.Flags().BoolVar(&full, "full", false, "full re-index of all files")
 	cmd.Flags().BoolVar(&showProgress, "progress", false, "show sync progress")
+	cmd.Flags().BoolVar(&showTimings, "timings", false, "show wall time for every sync phase")
 	cmd.Flags().BoolVar(&exportGraph, "export", false, "export current branch graph to a file")
 	cmd.Flags().BoolVar(&importGraph, "import", false, "import a graph export file")
 	cmd.Flags().StringVar(&branch, "branch", "", "target branch for import (auto-detected if empty)")
 
-	return cmd
+	return routeCommand(cmd)
 }
 
 // ctx returns the command's context or a background context.
@@ -339,8 +459,9 @@ func ctx(cmd *cobra.Command) context.Context {
 	return context.Background()
 }
 
-// runQueueEnrichment opens the queue store, populates it with unprocessed documents,
-// and runs the worker pool to process them.
+// runQueueEnrichment populates document/image jobs. By default model work is
+// deferred; a nil provider retains legacy model-free bookkeeping. An explicit
+// process flag selects execution (queue run) or queue-only behavior (watch).
 func runQueueEnrichment(
 	ctx context.Context,
 	cfg *config.Config,
@@ -349,6 +470,7 @@ func runQueueEnrichment(
 	docsCache *docs.Cache,
 	logFn func(format string, args ...any),
 	warnFn func(format string, args ...any),
+	process ...bool,
 ) error {
 	queuePath := cfg.ConfigDir + "/queue.db"
 	qs, err := queue.Open(queuePath)
@@ -370,8 +492,20 @@ func runQueueEnrichment(
 		return fmt.Errorf("populate queue: %w", err)
 	}
 
-	pending := qs.PendingCount()
+	pending := 0
+	for _, kind := range []queue.JobType{queue.JobDocExtract, queue.JobImageDescribe} {
+		n, _, _ := qs.CountByType(kind)
+		pending += n
+	}
 	if pending == 0 {
+		return nil
+	}
+	deferWork := docsProvider != nil
+	if len(process) > 0 {
+		deferWork = !process[0]
+	}
+	if deferWork {
+		logFn("[queue] %d document/image jobs pending; run 'codeeagle queue run' to enrich", pending)
 		return nil
 	}
 
@@ -427,10 +561,18 @@ func runQueueEnrichment(
 	pool.Run(ctx)
 	close(progressDone)
 
-	stats, _ := qs.Stats()
-	logFn("[queue] Enrichment complete: %d done, %d failed, %d skipped", stats.Done, stats.Failed, stats.Skipped)
+	stats, err := qs.Stats()
+	if err != nil {
+		return err
+	}
+	done, failed := 0, 0
+	for _, kind := range []queue.JobType{queue.JobDocExtract, queue.JobImageDescribe} {
+		done += stats.ByType[kind].Done
+		failed += stats.ByType[kind].Failed
+	}
+	logFn("[queue] Enrichment complete: %d done, %d failed, %d skipped", done, failed, stats.Skipped)
 
-	if err := qs.PurgeCompleted(); err != nil {
+	if err := qs.PurgeCompletedTypes(queue.JobDocExtract, queue.JobImageDescribe); err != nil {
 		warnFn("Warning: queue purge completed: %v", err)
 	}
 	if err := qs.PurgeFailed(); err != nil {
@@ -472,6 +614,9 @@ func populateQueue(
 			continue
 		}
 		kind := node.Properties["kind"]
+		if kind == "section" {
+			continue
+		}
 		g, ok := groups[hash]
 		if !ok {
 			g = &hashGroup{contentHash: hash, kind: kind}

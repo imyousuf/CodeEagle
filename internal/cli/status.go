@@ -10,29 +10,45 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"github.com/imyousuf/CodeEagle/internal/embedding"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	"time"
 )
+
+func printDaemonJobStatus(out io.Writer, reply daemon.Response) {
+	fmt.Fprintf(out, "  Pending embedding checks: %d\n", reply.PendingEmbeddings)
+	if reply.BackgroundFailures > 0 {
+		fmt.Fprintf(out, "  Background failures: %d\n  Last background error: %s\n  Next background retry: %s\n", reply.BackgroundFailures, reply.BackgroundError, reply.BackgroundRetryAt.Format("2006-01-02 15:04:05"))
+	}
+	if reply.FileErrorCount > 0 {
+		fmt.Fprintf(out, "  File errors: %d\n", reply.FileErrorCount)
+		for _, failure := range reply.FileErrors {
+			fmt.Fprintf(out, "    %s: %s\n", failure.Path, failure.Message)
+		}
+	}
+}
 
 func newStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show indexing status and graph stats",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
 			defer store.Close()
 
-			stats, err := store.Stats(context.Background())
+			stats, err := store.Stats(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("get stats: %w", err)
 			}
@@ -64,7 +80,27 @@ func newStatusCmd() *cobra.Command {
 			}
 
 			// Show vector search status.
-			showVectorStatus(cfg, store, currentBranch, out)
+			packages, e := store.QueryNodes(cmd.Context(), graph.NodeFilter{Type: graph.NodePackage})
+			if e != nil {
+				return e
+			}
+			modules, e := store.QueryNodes(cmd.Context(), graph.NodeFilter{Type: graph.NodeModule})
+			if e != nil {
+				return e
+			}
+			packages = append(packages, modules...)
+			seenSummary := false
+			for _, n := range packages {
+				if n.Properties["summary_text"] != "" {
+					seenSummary = true
+					break
+				}
+			}
+			if cfg.Agents.AutoSummarize || seenSummary {
+				counts := summaries.Counts(packages, time.Now())
+				fmt.Fprintf(out, "  Stale package summaries: %d\n  Summary staleness p95: %.0fs\n", counts.Stale, counts.StalenessAgeP95Seconds)
+			}
+			showVectorStatusContext(cmd.Context(), cfg, store, currentBranch, out)
 
 			// Show git branch info for configured repositories.
 			if len(cfg.Repositories) > 0 {
@@ -98,10 +134,10 @@ func newStatusCmd() *cobra.Command {
 		},
 	}
 
-	return cmd
+	return routeCommand(cmd)
 }
 
-func showVectorStatus(cfg *config.Config, store graph.Store, branch string, out io.Writer) {
+func showVectorStatusContext(ctx context.Context, cfg *config.Config, store graph.Store, branch string, out io.Writer) {
 	if cfg.ConfigDir == "" {
 		return
 	}
@@ -125,12 +161,24 @@ func showVectorStatus(cfg *config.Config, store graph.Store, branch string, out 
 	}
 
 	// Index exists — try to read metadata.
-	vs, vsErr := vectorstore.New(store, nil, branch, idxPath, dbPath)
+	var vs *vectorstore.VectorStore
+	var vsErr error
+	if o, ok := ctx.Value(daemonOwnerKey{}).(*daemonOwner); ok {
+		vs = o.vectors
+	} else {
+		vs, vsErr = vectorstore.NewReadOnly(store, nil, branch, idxPath, dbPath)
+		if vs != nil {
+			defer vs.Close()
+		}
+	}
 	if vsErr != nil {
 		fmt.Fprintf(out, "  Vector Search: index exists but cannot open (%v)\n\n", vsErr)
 		return
 	}
-	defer vs.Close()
+	if vs == nil {
+		fmt.Fprint(out, "  Vector Search: unavailable\n\n")
+		return
+	}
 
 	meta, _ := vs.LoadMetaOnly()
 
@@ -149,7 +197,7 @@ func showVectorStatus(cfg *config.Config, store graph.Store, branch string, out 
 		}
 		// An index behind the graph returns thin, misleading results and
 		// nothing about a search says so; this is the place to say it.
-		if stale, missing, err := vs.Staleness(context.Background()); err == nil && (stale > 0 || missing > 0) {
+		if stale, missing, err := vs.Staleness(ctx); err == nil && (stale > 0 || missing > 0) {
 			fmt.Fprintf(out, "    Behind graph:   %d indexed nodes no longer exist, %d embeddable nodes not indexed\n",
 				stale, missing)
 			fmt.Fprintf(out, "                    run 'codeeagle vectorindex --force' to rebuild\n")

@@ -9,8 +9,13 @@ import (
 
 // BranchSyncState tracks the sync state for a single branch.
 type BranchSyncState struct {
-	LastCommit string    `json:"last_commit,omitempty"`
-	Timestamp  time.Time `json:"timestamp"`
+	// RetryPaths are repository-relative failures retried before new changes.
+	// Commit and working-tree progress can advance independently of bad files.
+	RetryPaths       []string  `json:"retry_paths,omitempty"`
+	WorkingTreePaths []string  `json:"working_tree_paths,omitempty"`
+	RepositoryID     string    `json:"repository_id,omitempty"`
+	LastCommit       string    `json:"last_commit,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
 	// MarkdownSectionsVersion is the markdown section format this branch's
 	// nodes have been brought up to. Per branch, because the backfill only
 	// rewrites the scope being written: done once on a feature branch, it
@@ -25,6 +30,7 @@ type BranchSyncState struct {
 
 // SyncState tracks the last synchronization point for a repository.
 type SyncState struct {
+	ScopeRegistryReady bool `json:"scope_registry_ready,omitempty"`
 	// BranchStates holds per-branch sync state.
 	BranchStates map[string]*BranchSyncState `json:"branch_states,omitempty"`
 	// LastImportTime is when the export file was last imported.

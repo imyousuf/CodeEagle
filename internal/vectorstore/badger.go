@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 
@@ -19,12 +21,14 @@ const (
 	prefixMeta  = "meta:"  // meta:<branch> → VectorIndexMeta JSON
 	// prefixText records, per node, a hash of the text its vectors were made
 	// from, so a node whose text changed is embedded again.
-	prefixText = "text:" // text:<nodeID> → hash of the embedded text
+	prefixText      = "text:" // text:<nodeID> → hash of the embedded text
+	prefixChunkMeta = "cm\x00"
 )
 
 // BadgerPersistence keeps a vector index's chunks, text hashes and metadata
 // in a BadgerDB of its own (vec.db) and the index itself in a file (vec.idx).
 type BadgerPersistence struct {
+	gcMu    sync.Mutex
 	db      *badger.DB
 	idxPath string
 }
@@ -80,12 +84,17 @@ func openBadgerReadOnly(dbPath string) (*badger.DB, error) {
 
 // PutChunk stores a chunk as JSON under chunk:<key>.
 func (b *BadgerPersistence) PutChunk(key string, entry ChunkEntry) error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
 	return b.db.Update(func(txn *badger.Txn) error {
-		return txn.Set([]byte(prefixChunk+key), data)
+		if err := txn.Set([]byte(prefixChunk+key), data); err != nil {
+			return err
+		}
+		return putChunkMetadata(txn, key, entry)
 	})
 }
 
@@ -126,9 +135,7 @@ func (b *BadgerPersistence) EachChunkKey(fn func(key string)) error {
 
 // DeleteNode removes a node's chunks and its text hash.
 func (b *BadgerPersistence) DeleteNode(nodeID string) error {
-	b.deleteByPrefix([]byte(prefixChunk + nodeID + ":"))
-	_ = b.db.Update(func(txn *badger.Txn) error { return txn.Delete([]byte(prefixText + nodeID)) })
-	return nil
+	return b.ReplaceNode(nodeID, nil, "")
 }
 
 // PutTextHashes records the text each node's vectors were made from.
@@ -141,6 +148,107 @@ func (b *BadgerPersistence) PutTextHashes(hashes map[string]string) error {
 		}
 	}
 	return wb.Flush()
+}
+
+// TextHash and NodeChunkKeys keep changed-node updates independent of corpus size.
+func (b *BadgerPersistence) TextHash(id string) (string, error) {
+	var value string
+	err := b.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get([]byte(prefixText + id))
+		if err != nil {
+			return err
+		}
+		return item.Value(func(data []byte) error { value = string(data); return nil })
+	})
+	if err == badger.ErrKeyNotFound {
+		return "", nil
+	}
+	return value, err
+}
+func (b *BadgerPersistence) NodeChunkKeys(id string) ([]string, error) {
+	var keys []string
+	err := b.db.View(func(txn *badger.Txn) error {
+		prefix := []byte(prefixChunk + id + ":")
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Seek(prefix); it.Valid(); it.Next() {
+			keys = append(keys, strings.TrimPrefix(string(it.Item().Key()), prefixChunk))
+		}
+		return nil
+	})
+	return keys, err
+}
+
+// ReplaceNode atomically publishes all chunks and the legacy text hash. Cache
+// keys are separate and survive both replacement and full-index Clear.
+func (b *BadgerPersistence) ReplaceNode(id string, chunks []ChunkEntry, hash string) error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
+	return b.db.Update(func(txn *badger.Txn) error {
+		prefix := []byte(prefixChunk + id + ":")
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.Prefix = prefix
+		it := txn.NewIterator(opts)
+		var keys [][]byte
+		for it.Seek(prefix); it.Valid(); it.Next() {
+			keys = append(keys, it.Item().KeyCopy(nil))
+		}
+		it.Close()
+		for _, key := range keys {
+			if err := txn.Delete(key); err != nil {
+				return err
+			}
+			if err := txn.Delete(metadataKey(strings.TrimPrefix(string(key), prefixChunk))); err != nil {
+				return err
+			}
+		}
+		for _, chunk := range chunks {
+			data, err := json.Marshal(chunk)
+			if err != nil {
+				return err
+			}
+			key := fmt.Sprintf("%s%s:%d", prefixChunk, id, chunk.ChunkIndex)
+			if err := txn.Set([]byte(key), data); err != nil {
+				return err
+			}
+			if err := putChunkMetadata(txn, strings.TrimPrefix(key, prefixChunk), chunk); err != nil {
+				return err
+			}
+		}
+		if hash == "" {
+			return txn.Delete([]byte(prefixText + id))
+		}
+		return txn.Set([]byte(prefixText+id), []byte(hash))
+	})
+}
+
+// Cache vectors are JSON float32 arrays under emb NUL model NUL dims NUL SHA256.
+func (b *BadgerPersistence) CachedEmbedding(model string, dims int, hash string) ([]float32, error) {
+	var vector []float32
+	err := b.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get([]byte(kitvectorstore.EmbeddingCacheKey(model, dims, hash)))
+		if err != nil {
+			return err
+		}
+		return item.Value(func(data []byte) error { return json.Unmarshal(data, &vector) })
+	})
+	if err == badger.ErrKeyNotFound {
+		return nil, fs.ErrNotExist
+	}
+	return vector, err
+}
+func (b *BadgerPersistence) CacheEmbedding(model string, dims int, hash string, vector []float32) error {
+	data, err := json.Marshal(vector)
+	if err != nil {
+		return err
+	}
+	return b.db.Update(func(txn *badger.Txn) error {
+		return txn.Set([]byte(kitvectorstore.EmbeddingCacheKey(model, dims, hash)), data)
+	})
 }
 
 // TextHashes reads every recorded text hash, by node ID.
@@ -166,8 +274,11 @@ func (b *BadgerPersistence) TextHashes() (map[string]string, error) {
 
 // Clear removes every chunk and text hash.
 func (b *BadgerPersistence) Clear() error {
+	b.gcMu.Lock()
+	defer b.gcMu.Unlock()
 	b.deleteByPrefix([]byte(prefixChunk))
 	b.deleteByPrefix([]byte(prefixText))
+	b.deleteByPrefix([]byte(prefixChunkMeta))
 	return nil
 }
 

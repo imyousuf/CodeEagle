@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 
@@ -13,20 +14,27 @@ import (
 
 // exportRecord is the JSON-lines format for export/import.
 type exportRecord struct {
-	Kind   string          `json:"kind"`             // "node" or "edge"
+	Kind   string          `json:"kind"`             // "node", "edge", or "reference"
 	Branch string          `json:"branch,omitempty"` // branch name (empty for legacy exports)
 	Data   json.RawMessage `json:"data"`
 }
 
 // Export writes all nodes and edges from the write branch to w in JSON-lines format.
-func (s *BranchStore) Export(_ context.Context, w io.Writer) error {
-	return s.ExportBranch(context.Background(), w, s.writeBranch)
+func (s *BranchStore) Export(ctx context.Context, w io.Writer) error {
+	return s.ExportBranch(ctx, w, s.writeBranch)
 }
 
 // ExportBranch writes all nodes and edges for the given branch to w in JSON-lines format.
-func (s *BranchStore) ExportBranch(_ context.Context, w io.Writer, branch string) error {
+func (s *BranchStore) ExportBranch(ctx context.Context, w io.Writer, branch string) error {
 	enc := json.NewEncoder(w)
-	return s.db.View(func(txn *badger.Txn) error {
+	return s.read(ctx, func(txn *badger.Txn) error {
+		// Retired rows are logically deleted even while background cleanup is
+		// still removing their physical keys. Never export them for re-import.
+		if _, err := txn.Get(retiredKey(branch)); err == nil {
+			return nil
+		} else if !errors.Is(err, badger.ErrKeyNotFound) {
+			return err
+		}
 		// Export nodes.
 		if err := scanBranchNodes(txn, branch, func(node *graph.Node) bool {
 			data, err := json.Marshal(node)
@@ -63,7 +71,15 @@ func (s *BranchStore) ExportBranch(_ context.Context, w io.Writer, branch string
 				return fmt.Errorf("encode edge: %w", err)
 			}
 		}
-		return nil
+		// References outlive linker edits to node properties. Export one
+		// direction only; import recreates both indexes.
+		return visitEntries(txn, fileIndexKey(prefixRef, branch, "file"), func(e FileIndexEntry) error {
+			data, err := json.Marshal(e)
+			if err != nil {
+				return err
+			}
+			return enc.Encode(exportRecord{Kind: "reference", Branch: branch, Data: data})
+		})
 	})
 }
 
@@ -215,6 +231,22 @@ func (s *BranchStore) importRecord(ctx context.Context, rec exportRecord, branch
 	defer func() { s.writeBranch = origBranch }()
 
 	switch rec.Kind {
+	case "reference":
+		var e FileIndexEntry
+		if err := json.Unmarshal(rec.Data, &e); err != nil {
+			return err
+		}
+		if err := validateIndexComponents(branch, e.Name, e.FilePath, e.NodeID, e.Kind); err != nil {
+			return err
+		}
+		return s.View(branch, []string{branch}).update(func(txn *badger.Txn) error {
+			for _, key := range entryKeys(prefixRef, branch, e) {
+				if err := txn.Set(key, rec.Data); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	case "node":
 		var node graph.Node
 		if err := json.Unmarshal(rec.Data, &node); err != nil {

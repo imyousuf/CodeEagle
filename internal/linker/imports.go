@@ -51,6 +51,9 @@ func (l *Linker) linkImports(ctx context.Context) (int, error) {
 	seen := make(map[string]bool) // avoid duplicate edges
 
 	for _, imp := range imports {
+		if !l.selected(imp) {
+			continue
+		}
 		matches := l.findManifestMatches(imp, manifestByName)
 		for _, manifest := range matches {
 			edgeKey := imp.ID + "→" + manifest.ID

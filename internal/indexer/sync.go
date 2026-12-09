@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,15 @@ type hashEntry struct {
 // it compares file modification times. The branch parameter controls which
 // branch state to use for git-aware sync tracking.
 func SyncFiles(ctx context.Context, idx *Indexer, paths []string, configDir string, full bool, branch string) error {
+	if idx.layerStore != nil {
+		allGit := len(paths) > 0
+		for _, path := range paths {
+			allGit = allGit && IsGitRepo(path)
+		}
+		if allGit {
+			return idx.syncLayers(ctx, paths, configDir, full)
+		}
+	}
 	statePath := filepath.Join(configDir, syncStateFile)
 	state, err := LoadSyncState(statePath)
 	if err != nil {
@@ -126,80 +136,80 @@ func SyncFiles(ctx context.Context, idx *Indexer, paths []string, configDir stri
 // IsGitRepo checks if the given path has a .git directory.
 func IsGitRepo(path string) bool {
 	info, err := os.Stat(filepath.Join(path, ".git"))
-	return err == nil && info.IsDir()
+	return err == nil && (info.IsDir() || info.Mode().IsRegular())
 }
 
 // syncGitRepo performs git-aware sync for a repository.
 func syncGitRepo(ctx context.Context, idx *Indexer, repoPath string, state *SyncState, full bool, branch string) error {
+	identity, err := gitutil.ResolveIdentity(repoPath)
+	if err != nil {
+		return err
+	}
 	currentHEAD, err := gitutil.GetCurrentHEAD(repoPath)
 	if err != nil {
 		return fmt.Errorf("get HEAD: %w", err)
 	}
-
 	bs := state.GetBranchState(branch)
-
-	if bs.LastCommit == "" || full {
-		// Full re-index.
-		if idx.verbose {
-			idx.log("Full index of %s (HEAD: %s, branch: %s)", repoPath, currentHEAD[:min(12, len(currentHEAD))], branch)
+	bs.RepositoryID = identity.RepositoryID
+	attempted := map[string]bool{}
+	// Retry old failures before considering newer commits or dirty paths.
+	for _, rel := range bs.RetryPaths {
+		if err := syncGitPath(ctx, idx, repoPath, rel, attempted); err != nil {
+			return err
 		}
+	}
+	walk := func() error {
 		if err := idx.IndexDirectory(ctx, repoPath); err != nil {
 			return err
 		}
-	} else if bs.LastCommit == currentHEAD {
-		// HEAD has not moved, but the working tree may still have changed.
-		// Skipping here was wrong: a file is usually written long before it
-		// is committed, and often never is, so an index that only moves with
-		// HEAD is stale for exactly as long as someone is working. It also
-		// made the worker useless on git-backed projects -- it fires on a
-		// file event, and every sync it triggered did nothing.
-		if err := syncWorkingTree(ctx, idx, repoPath); err != nil {
+		markWalkAttempts(idx, attempted)
+		return nil
+	}
+	if bs.LastCommit == "" || full {
+		if idx.verbose {
+			idx.log("Full index of %s (HEAD: %s, branch: %s)", repoPath, currentHEAD[:min(12, len(currentHEAD))], branch)
+		}
+		if err := walk(); err != nil {
 			return err
 		}
-	} else {
-		// Diff-aware incremental sync.
+	} else if bs.LastCommit != currentHEAD {
 		added, modified, deleted, err := gitutil.GetChangedFilesSince(repoPath, bs.LastCommit)
 		if err != nil {
-			// If diff fails (e.g. force push), fall back to full index.
 			if idx.verbose {
 				idx.log("Diff failed (%v), falling back to full index of %s", err, repoPath)
 			}
-			if err := idx.IndexDirectory(ctx, repoPath); err != nil {
+			if err := walk(); err != nil {
 				return err
 			}
 		} else {
 			if idx.verbose {
-				idx.log("Incremental sync of %s: %d added, %d modified, %d deleted",
-					repoPath, len(added), len(modified), len(deleted))
+				idx.log("Incremental sync of %s: %d added, %d modified, %d deleted", repoPath, len(added), len(modified), len(deleted))
 			}
-
-			// Delete nodes for deleted files.
-			// Git diff returns relative paths — use them directly since the graph
-			// now stores relative paths.
-			for _, relPath := range deleted {
-				if err := idx.Store().DeleteByFile(ctx, relPath); err != nil {
-					idx.log("Warning: delete by file %s: %v", relPath, err)
-				}
-			}
-
-			// Re-index added and modified files with current sync time.
-			syncTime := time.Now()
-			for _, relPath := range append(added, modified...) {
-				absPath := filepath.Join(repoPath, relPath)
-				// A changed file the configuration leaves out is not indexed
-				// because it was committed: the walk of a full index skips
-				// it, and a diff must agree.
-				if idx.matcher.MatchFile(absPath) {
-					continue
-				}
-				if err := idx.IndexFileWithTimestamp(ctx, absPath, syncTime); err != nil {
-					idx.log("Warning: index file %s: %v", absPath, err)
+			// Read the current checkout: a committed deletion may already have an
+			// uncommitted replacement at the same path.
+			for _, paths := range [][]string{deleted, added, modified} {
+				for _, rel := range paths {
+					if err := syncGitPath(ctx, idx, repoPath, rel, attempted); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
-
+	if err := syncWorkingTree(ctx, idx, repoPath, attempted, bs.WorkingTreePaths...); err != nil {
+		return err
+	}
+	changed, deleted, err := gitutil.GetWorkingTreeChanges(repoPath)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bs.RetryPaths = repositoryRetryPaths(idx, repoPath)
 	bs.LastCommit = currentHEAD
+	bs.WorkingTreePaths = append(append([]string(nil), changed...), deleted...)
+	sort.Strings(bs.WorkingTreePaths)
 	bs.Timestamp = time.Now()
 	return nil
 }
@@ -211,48 +221,26 @@ func syncGitRepo(ctx context.Context, idx *Indexer, repoPath string, state *Sync
 // what the database recorded, but here git has already told us precisely what
 // differs, and re-reading a handful of named files costs less than the walk
 // that answering the same question by mtime would need.
-func syncWorkingTree(ctx context.Context, idx *Indexer, repoPath string) error {
+func syncWorkingTree(ctx context.Context, idx *Indexer, repoPath string, attempted map[string]bool, previous ...string) error {
 	changed, deleted, err := gitutil.GetWorkingTreeChanges(repoPath)
 	if err != nil {
-		// Not fatal: a repository in an odd state should not fail the sync,
-		// and the next commit will bring these files in anyway.
-		idx.log("Warning: read working tree of %s: %v", repoPath, err)
-		return nil
+		return fmt.Errorf("read working tree of %s: %w", repoPath, err)
 	}
+	changed = append(changed, previous...)
 	if len(changed) == 0 && len(deleted) == 0 {
 		if idx.verbose {
 			idx.log("Nothing changed in %s since the last sync", repoPath)
 		}
 		return nil
 	}
-
 	if idx.verbose || idx.showProgress {
 		idx.log("Working tree of %s: %d changed, %d deleted", repoPath, len(changed), len(deleted))
 	}
-
-	for _, relPath := range deleted {
-		if err := idx.Store().DeleteByFile(ctx, relPath); err != nil {
-			idx.log("Warning: delete by file %s: %v", relPath, err)
-		}
-	}
-
-	syncTime := time.Now()
-	for _, relPath := range changed {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		absPath := filepath.Join(repoPath, relPath)
-		// git reports a path that may since have been removed again, and a
-		// directory when a whole tree is untracked; neither is indexable.
-		info, err := os.Stat(absPath)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if err := idx.IndexFileWithTimestamp(ctx, absPath, syncTime); err != nil {
-			idx.log("Warning: index file %s: %v", absPath, err)
+	for _, paths := range [][]string{deleted, changed} {
+		for _, rel := range paths {
+			if err := syncGitPath(ctx, idx, repoPath, rel, attempted); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -683,6 +671,13 @@ func AutoImportIfNeeded(ctx context.Context, store *embedded.BranchStore, export
 
 // CleanupStaleBranches removes graph data for branches that no longer exist in git.
 func CleanupStaleBranches(ctx context.Context, store *embedded.BranchStore, repoPath string, state *SyncState, logFn func(format string, args ...any)) error {
+	if !IsGitRepo(repoPath) {
+		return nil
+	}
+	identity, err := gitutil.ResolveIdentity(repoPath)
+	if err != nil {
+		return err
+	}
 	branches, err := gitutil.ListLocalBranches(repoPath)
 	if err != nil {
 		return fmt.Errorf("list local branches: %w", err)
@@ -694,19 +689,36 @@ func CleanupStaleBranches(ctx context.Context, store *embedded.BranchStore, repo
 	}
 	// Always keep "default" (used by NewStore backward-compat wrapper).
 	existing["default"] = struct{}{}
-
-	// Clean up sync state for dead branches.
-	cleaned := state.CleanupStaleBranches(existing)
-
-	// Clean up graph data for dead branches.
-	dbBranches, err := store.ListBranches()
+	live, err := gitutil.LiveWorktreeScopes(repoPath)
 	if err != nil {
-		return fmt.Errorf("list DB branches: %w", err)
+		return err
 	}
-
-	for _, branch := range dbBranches {
-		if embedded.IsReservedScope(branch) {
-			continue // ours, not a branch; git will never list it
+	for scope := range live {
+		existing[scope] = struct{}{}
+	}
+	var cleaned []string
+	// One-time adoption of databases created before scopes were registered.
+	if !state.ScopeRegistryReady {
+		scopes, err := store.ListBranches()
+		if err != nil {
+			return err
+		}
+		for _, scope := range scopes {
+			state.GetBranchState(scope)
+		}
+		state.ScopeRegistryReady = true
+	}
+	// State is the scope registry: never scan every node to discover scopes
+	// during sync. Legacy orphan scopes are left to explicit maintenance.
+	for branch, bs := range state.BranchStates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if bs.RepositoryID != "" && bs.RepositoryID != identity.RepositoryID {
+			continue
+		}
+		if embedded.IsReservedScope(branch) && !strings.HasPrefix(branch, "@d/"+identity.RepositoryID+"/") && !strings.HasPrefix(branch, "@w/"+identity.RepositoryID+"/") {
+			continue
 		}
 		if _, ok := existing[branch]; !ok {
 			if logFn != nil {
@@ -716,6 +728,7 @@ func CleanupStaleBranches(ctx context.Context, store *embedded.BranchStore, repo
 				return fmt.Errorf("delete branch %s: %w", branch, err)
 			}
 			cleaned = append(cleaned, branch)
+			delete(state.BranchStates, branch)
 		}
 	}
 

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -9,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 
@@ -71,7 +69,7 @@ Examples:
   codeeagle rag "parser" --no-docs`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
@@ -80,7 +78,7 @@ Examples:
 				return fmt.Errorf("no config directory found; run 'codeeagle init' first")
 			}
 
-			store, currentBranch, err := openReadOnlyBranchStore(cfg)
+			store, currentBranch, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
@@ -92,14 +90,14 @@ Examples:
 				}
 			}
 
-			vs, err := openReadOnlyVectorStore(cfg, store, currentBranch, logFn)
+			vs, closeVectors, err := commandVectors(cmd.Context(), cfg, store, currentBranch, false, logFn)
+			defer closeVectors()
 			if err != nil {
 				return err
 			}
 			if vs == nil {
 				return fmt.Errorf("no embedding provider available; install Ollama with nomic-embed-text-v2-moe or configure Vertex AI")
 			}
-			defer vs.Close()
 
 			loaded, err := vs.Load()
 			if err != nil {
@@ -130,7 +128,7 @@ Examples:
 				}
 			}
 
-			hybrid, err := search.Hybrid(context.Background(), store, vs, query, search.HybridOptions{
+			hybrid, err := search.Hybrid(cmd.Context(), store, vs, query, search.HybridOptions{
 				Limit: limit, Types: typeFilter, NoDocs: noDocs,
 				Package: pkg, Language: language, MinScore: minScore,
 			})
@@ -182,7 +180,7 @@ Examples:
 						ChunkText: r.ChunkText,
 					}
 					if showEdges {
-						jr.Edges = search.OneHopEdges(context.Background(), store, r.Node.ID)
+						jr.Edges = search.OneHopEdges(cmd.Context(), store, r.Node.ID)
 					}
 					jResults = append(jResults, jr)
 				}
@@ -225,7 +223,7 @@ Examples:
 				}
 
 				if showEdges {
-					edgeText := search.OneHopEdgesText(context.Background(), store, n.ID)
+					edgeText := search.OneHopEdgesText(cmd.Context(), store, n.ID)
 					if edgeText != "" {
 						fmt.Fprint(out, edgeText)
 					}
@@ -272,5 +270,5 @@ Examples:
 	cmd.Flags().BoolVar(&federate, "federate", false, "also search the indices named by `federate` in the config")
 	cmd.Flags().BoolVar(&noFede, "no-federate", false, "search only this index, ignoring `federate`")
 
-	return cmd
+	return routeCommand(cmd)
 }

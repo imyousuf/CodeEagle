@@ -1,0 +1,181 @@
+package layers
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"sort"
+
+	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+)
+
+// Index owns its data. Accessors return copies; indexes may be shared by
+// concurrent requests and survive replacement of the current manifest.
+type Index struct {
+	meta          Metadata
+	files         map[string]File
+	nodes         map[string]*graph.Node
+	sources       map[string][]string
+	fileNodes     map[string][]*graph.Node
+	edges         map[string][]*graph.Edge
+	symbols, refs map[string][]parsecache.Binding
+	types         map[graph.NodeType][]string
+	tokens        map[string][]string
+}
+
+func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Index, error) {
+	i := &Index{meta: m.Metadata, files: map[string]File{}, nodes: map[string]*graph.Node{}, edges: map[string][]*graph.Edge{}, symbols: map[string][]parsecache.Binding{}, refs: map[string][]parsecache.Binding{}, types: map[graph.NodeType][]string{}, tokens: map[string][]string{}}
+	i.sources = map[string][]string{}
+	i.fileNodes = map[string][]*graph.Node{}
+	paths := make([]string, 0, len(m.Files))
+	for p := range m.Files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		f := m.Files[p]
+		i.files[p] = f
+		if f.Deleted {
+			continue
+		}
+		e, hit, err := cache.Get(ctx, CacheKey(m.Metadata, p, f))
+		if err != nil {
+			return nil, err
+		}
+		if !hit {
+			return nil, fmt.Errorf("missing parse artifact: %s", p)
+		}
+		for _, n := range e.Nodes {
+			if n == nil {
+				return nil, fmt.Errorf("nil cached node: %s", p)
+			}
+			i.fileNodes[p] = append(i.fileNodes[p], n)
+			i.sources[n.ID] = append(i.sources[n.ID], p)
+			if old, exists := i.nodes[n.ID]; exists {
+				if old.Type != n.Type || old.Name != n.Name || old.QualifiedName != n.QualifiedName || (!SharedType(n.Type) && old.FilePath != n.FilePath) {
+					return nil, fmt.Errorf("conflicting cached node ID %q in %s", n.ID, p)
+				}
+				// Sorted source paths choose the canonical value independently
+				// of map iteration. Every contributor remains available below.
+				continue
+			}
+			i.nodes[n.ID] = n
+			i.types[n.Type] = append(i.types[n.Type], n.ID)
+		}
+		for _, edge := range e.Edges {
+			if edge == nil {
+				return nil, fmt.Errorf("nil cached edge: %s", p)
+			}
+			i.edges[p] = append(i.edges[p], edge)
+		}
+		for _, s := range e.Symbols {
+			i.symbols[s.Name] = append(i.symbols[s.Name], s)
+		}
+		for _, r := range e.References {
+			i.refs[r.Name] = append(i.refs[r.Name], r)
+		}
+		for id, tokens := range e.Tokens {
+			for _, token := range tokens {
+				i.tokens[token] = append(i.tokens[token], id)
+			}
+		}
+	}
+	for token, ids := range i.tokens {
+		sort.Strings(ids)
+		i.tokens[token] = slices.Compact(ids)
+	}
+	return i, nil
+}
+
+// SharedType identifies structural entities a parser may emit for several
+// source files. A package/service with its own source path remains file-owned.
+func SharedType(t graph.NodeType) bool {
+	switch t {
+	case graph.NodeDirectory, graph.NodePackage, graph.NodeYear, graph.NodeMonth, graph.NodeDate, graph.NodeTopic, graph.NodeService:
+		return true
+	}
+	return false
+}
+
+func (i *Index) Shared(id string) bool {
+	n := i.nodes[id]
+	sources := i.sources[id]
+	return n != nil && len(sources) > 0 && (len(sources) > 1 || (SharedType(n.Type) && n.FilePath != sources[0]))
+}
+
+func (i *Index) Sources(id string) []string { return slices.Clone(i.sources[id]) }
+
+// FileNodes includes structural contributors whose own FilePath is a
+// directory or empty. They must not disappear when publishing main's files.
+func (i *Index) FileNodes(path string) []*graph.Node {
+	var out []*graph.Node
+	for _, n := range i.fileNodes[path] {
+		copy := *n
+		copy.Properties = maps.Clone(n.Properties)
+		copy.Metrics = maps.Clone(n.Metrics)
+		out = append(out, &copy)
+	}
+	return out
+}
+func (i *Index) Metadata() Metadata { return i.meta }
+
+// Nodes returns independent node values in stable ID order.
+func (i *Index) Nodes() []*graph.Node {
+	ids := make([]string, 0, len(i.nodes))
+	for id := range i.nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]*graph.Node, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, i.Node(id))
+	}
+	return out
+}
+func (i *Index) Files() map[string]File        { return maps.Clone(i.files) }
+func (i *Index) File(path string) (File, bool) { f, ok := i.files[path]; return f, ok }
+func (i *Index) Node(id string) *graph.Node {
+	n := i.nodes[id]
+	if n == nil {
+		return nil
+	}
+	copy := *n
+	copy.Properties = maps.Clone(n.Properties)
+	copy.Metrics = maps.Clone(n.Metrics)
+	return &copy
+}
+func (i *Index) ByType(t graph.NodeType) []*graph.Node {
+	out := make([]*graph.Node, 0, len(i.types[t]))
+	for _, id := range i.types[t] {
+		out = append(out, i.Node(id))
+	}
+	return out
+}
+func (i *Index) Symbols(name string) []parsecache.Binding {
+	return append([]parsecache.Binding(nil), i.symbols[name]...)
+}
+func (i *Index) References(name string) []parsecache.Binding {
+	return append([]parsecache.Binding(nil), i.refs[name]...)
+}
+
+// ReferenceBindings returns persisted evidence even when a consumer has
+// cleared the corresponding node property after materialising main's edges.
+func (i *Index) ReferenceBindings() []parsecache.Binding {
+	var out []parsecache.Binding
+	for _, bindings := range i.refs {
+		out = append(out, bindings...)
+	}
+	return out
+}
+func (i *Index) Token(token string) []string { return append([]string(nil), i.tokens[token]...) }
+func (i *Index) Edges(path string) []*graph.Edge {
+	out := make([]*graph.Edge, 0, len(i.edges[path]))
+	for _, e := range i.edges[path] {
+		copy := *e
+		copy.Properties = maps.Clone(e.Properties)
+		out = append(out, &copy)
+	}
+	return out
+}

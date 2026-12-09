@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +32,7 @@ func TestOpensAnIndexSeededInTodaysFormat(t *testing.T) {
 			name: "vec.idx from a previous save",
 			write: func(t *testing.T, idxPath string) {
 				prior := newPaths(t)
-				vs := openStore(t, newMemGraph(), newFakeEmbedder(), prior)
+				vs := openStore(t, newMemGraph(n1, n2, gone), newFakeEmbedder(), prior)
 				if err := vs.IndexNodes(context.Background(), []*graph.Node{n1, n2, gone}); err != nil {
 					t.Fatalf("IndexNodes: %v", err)
 				}
@@ -148,6 +149,9 @@ func TestOpensAnIndexSeededInTodaysFormat(t *testing.T) {
 			after := rawMap(t, p.db)
 			var keys []string
 			for k := range after {
+				if strings.HasPrefix(k, "emb\x00") || strings.HasPrefix(k, "cm\x00") {
+					continue
+				} // additive cache is pinned by the extended format golden
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)

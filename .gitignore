@@ -51,3 +51,4 @@ internal/app/frontend/dist/
 
 # Python bytecode from the benchmark scripts
 __pycache__/
+/bench-out/

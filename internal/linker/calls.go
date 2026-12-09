@@ -63,6 +63,9 @@ func (l *Linker) linkCalls(ctx context.Context) (int, error) {
 	// Find nodes with unresolved calls and resolve them.
 	linked := 0
 	for _, caller := range allCallable {
+		if !l.selected(caller) {
+			continue
+		}
 		unresolvedStr, ok := caller.Properties["unresolved_calls"]
 		if !ok || unresolvedStr == "" {
 			continue

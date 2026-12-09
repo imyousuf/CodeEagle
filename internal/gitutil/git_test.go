@@ -223,6 +223,7 @@ func TestGetCurrentBranchInvalidRepo(t *testing.T) {
 }
 
 func TestListLocalBranches(t *testing.T) {
+	repoPath := newRepo(t)
 	branches, err := ListLocalBranches(repoPath)
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)

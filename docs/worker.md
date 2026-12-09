@@ -35,9 +35,19 @@ directories each of them indexes, and when one project's files have been quiet
 for a moment, runs that project's sync — from that project's directory, with
 that project's configuration.
 
-Each sync runs as a separate `codeeagle sync` process. That matters: a sync
-opens a database and may talk to a model for minutes, and if it fails, only
-that project is affected. The other projects carry on being watched.
+Sync runs in-process with the project's explicit configuration and root.
+The worker owns its graph and available vector handles until shutdown, and
+serves CLI and MCP reads over a Unix socket. Jobs recover parser panics as
+errors so other projects remain watched. A second worker naming an already
+owned database is refused, including when it uses a different configuration
+directory. Stop the existing owner before starting another one.
+
+Query, rag, status, sync, agent commands and find/brief/show use the owner
+when it is running. Without an owner they acquire its database lock for their
+direct operation. MCP graph tools acquire a direct handle for one operation
+when the worker is absent. Multi-step snapshot consistency and generation
+waits will be provided by the snapshot phase; this transport does not yet
+promise them.
 
 When `transcripts.jev_api_key` is set, each sync also relates what changed to
 the meetings that discussed it and refreshes those briefs, one bounded batch
@@ -49,6 +59,83 @@ syncs; `codeeagle relations` gets through it in one.
 ---
 
 ## 2. Registering more than one project
+
+### Database ownership protocol
+
+The daemon transport identifies a database by its canonical filesystem path,
+including symlink resolution. Ownership uses an exclusive `flock` on
+`<database>/daemon.lock`; two configuration directories naming the same
+database cannot create two owners. The lock file stays on disk after shutdown.
+Its presence does not mean a worker is running: the kernel lock is authoritative.
+
+The owner publishes `<ConfigDir>/codeeagle.sock` with mode `0600`. An endpoint
+record at `<database>/daemon.json` lets clients using another configuration
+directory find that socket. Stale sockets are removed only while the database
+lock is held. A live socket is never replaced. Shutdown stops requests and
+drains handlers, closes database handles, then releases the ownership lock.
+
+The wire format is one JSON request and response per Unix connection, with
+protocol version `1`. Requests carry an operation, repository identity, view
+root, optional paths, and an operation-specific payload. Responses carry a
+view, graph generation, requested/completed job revisions, pending-embedding
+count, per-file errors (count, paths and diagnostics), background failure count,
+last background error, next retry time, payload, and any whole-job error. Every daemon read request uses one Badger read
+transaction; its graph reads and generation stamp come from that snapshot.
+A generation advances in the same transaction as a graph publication and
+includes changes in the view's fallback scopes.
+
+This is **not whole-sync atomicity**: a reader can see a sync partway through,
+file by file. Ordinary files publish atomically; a file larger than one Badger
+transaction publishes several atomic chunks, each with its own generation.
+`--fresh` and `wait` complete only once the whole requested code job succeeds.
+They do not wait for embeddings or models. The RPC `wait` request takes the
+job's `revision`, which is distinct from the graph generation.
+
+Use `query --fresh`, `rag --fresh`, or `find --fresh` to schedule an incremental
+code sync for the caller's view, wait for its job revision, and then take the
+response snapshot. That sync's Git status/diff discovers dirty, untracked and
+deleted paths at the caller's root, including detached worktrees; there is no
+separate, discarded status probe. Per-file parse failures complete the job with
+diagnostics while successful files remain queryable; the retry ledger retries
+failed paths on the next sync. Whole-job failures (such as Git, store or linker
+errors) still fail the request. Standalone sync continues to warn on linker
+errors, while the daemon code lane reports them as job failures.
+
+Per-view queues coalesce saves for 300 ms and retain up to 4096 view records.
+Code jobs and background work have separate workers. Superseding saves cancel
+that view's running background work. Embedding reconciliation, global links,
+document models, service summaries, LLM linking and relations run in the
+background lane. The pending count records queued embeddable-node checks;
+cache hits can finish without making an embedding call. A zero count alone
+does not promise a fully embedded repository.
+
+Unfinished background work accumulates the union of changed paths and retains
+any Full request. Incremental vector work queries only those paths, without a
+gaps or staleness scan. Full vector initialization, format migration, repository
+backfill and stale-vector cleanup run only for explicit `sync --full` jobs;
+there is no periodic full sweep. Search filters vectors whose graph nodes were
+deleted until that cleanup. A backfill limit leaves pending checks for the next
+code job (or a Full job), and is not a background failure.
+
+Background failures retry per view with exponential backoff from 1 second to
+10 minutes. The failure count, last error and retry deadline persist across
+restart and appear in responses and `status`. Success resets the backoff;
+supersession cancellation does not count as a provider failure. New saves do
+not bypass an outstanding retry delay.
+
+Requested/completed revisions and background intent are persisted in the
+graph database under NUL-separated keys. Pending work is replayed after a
+restart; execution is at least once. Standalone sync retains its synchronous
+maintenance behavior when there is no worker.
+
+Clients first try the registered daemon. Direct readers acquire a shared
+lock on `daemon.lock`, so parallel queries can coexist; direct writers and
+the daemon require an exclusive lock. When neither a live socket nor the lock
+is available, clients retry for up to three seconds (or the caller's earlier
+deadline) before reporting the unavailable owner. The MCP graph
+adapter holds a direct fallback handle for one operation. Public verbs use
+independent request state instead of a shared mutex; previously loaded briefs
+can still be shown while a direct writer is busy.
 
 The worker's list of projects is the registry at **`~/.codeeagle.conf`**. This
 is the file that makes multi-project work possible, and it is worth
@@ -447,7 +534,44 @@ installation.
 
 ### Syncs are slower than expected
 
-Document and image enrichment calls a model per file. On a large or
-image-heavy project the first sync is long; later ones only touch what
-changed. `--concurrency 1` means projects queue behind each other, which is
-deliberate.
+Document and image model calls run in the background enrichment lane. Inspect
+`sync --timings` to distinguish indexing, linking and vector work from queued
+enrichment. `--concurrency 1` means projects queue behind each other.
+# Package summary refresh
+
+The main sync publishes deterministic package cards as node properties without
+calling a model. Cards contain package docs, the package README's first paragraph,
+exported signatures, endpoints, imports/importers and test names. Cards are kept
+out of embedding text until retrieval evaluation approves a ranking change.
+Incremental publication uses the changed/deleted files and their package and
+import indexes. Proven private Go edits reuse the public card and refresh only
+its body hashes; package membership is cache data in queue.db. README and public
+surface changes rebuild the affected card. A full sync rebuilds all cards.
+
+`agents.auto_summarize` defaults to false. When enabled, the daemon refreshes
+package summaries after code publication. Body-only changes preserve freshness;
+README/package-doc changes, three signature changes, or additions/removals of at
+least ten percent of the exported surface queue work. Smaller deltas accumulate
+against the last generated summary. Model/prompt changes queue low-priority work.
+The old version stays visible with `stale`, `stale_since` and `surface_delta`
+properties while a refresh is pending. Each response is published with its input
+digests, prompt/model identity, timestamp and version in one package-node update;
+a generation/digest check rejects a response if code moved during the call.
+
+Priority combines surface-delta size and persisted package query hits. Defaults:
+five seconds to settle, thirty minutes between package attempts, twenty calls per
+rolling hour, and two dollars per UTC day. `agents.summaries` configures these
+limits. Each attempt reserves $0.10 before constructing a client; failures and
+uncertain calls retain that charge. This is a configured conservative accounting
+reservation, not a provider invoice or a token-price estimate. Intent, attempts,
+hit counts and spend survive restarts in the existing queue database.
+
+`codeeagle summarize [--package P] [--force]` uses the same policy on demand on
+the default branch. It may wait for the short settle delay, and reports queued
+work when budgets or debounce defer it. `--force` bypasses freshness and debounce,
+but keeps the default-branch guard and spending caps. Status reports stale summary
+count and age p95 when summaries are enabled or a generated summary exists.
+Branch results join default summaries at read time with `approximate=true`;
+branch syncs never update fallback nodes. Packages without a default summary
+have cards only.
+

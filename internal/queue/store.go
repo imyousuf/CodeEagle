@@ -3,8 +3,10 @@ package queue
 import (
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -16,8 +18,11 @@ import (
 type JobType string
 
 const (
-	JobDocExtract    JobType = "doc-extract"
-	JobImageDescribe JobType = "image-describe"
+	JobDocExtract     JobType = "doc-extract"
+	JobImageDescribe  JobType = "image-describe"
+	JobServiceSummary JobType = "service-summary"
+	JobLLMLink        JobType = "llm-link"
+	JobGlobalLink     JobType = "global-link"
 )
 
 // JobTypes lists every kind of work the queue dispatches.
@@ -25,7 +30,7 @@ const (
 // Dequeue scans one index prefix per type, so a type missing from this list is
 // enqueued and then never picked up. Adding a type means adding it here.
 func JobTypes() []JobType {
-	return []JobType{JobDocExtract, JobImageDescribe}
+	return []JobType{JobDocExtract, JobImageDescribe, JobServiceSummary, JobLLMLink, JobGlobalLink}
 }
 
 // JobStatus represents the current state of a job.
@@ -41,6 +46,8 @@ const (
 
 // Job is a single enrichment work item in the queue.
 type Job struct {
+	Scope       string          `json:"scope,omitempty"`
+	Package     string          `json:"package,omitempty"`
 	ID          string          `json:"id"`
 	Type        JobType         `json:"type"`
 	Status      JobStatus       `json:"status"`
@@ -94,22 +101,69 @@ const (
 
 // Store is a persistent job queue backed by BadgerDB.
 type Store struct {
-	db *badger.DB
+	db       *badger.DB
+	release  func() error
+	once     sync.Once
+	closeErr error
+}
+
+var sharedQueues = struct {
+	sync.Mutex
+	dbs map[string]*queueHandle
+}{dbs: map[string]*queueHandle{}}
+
+type queueHandle struct {
+	db   *badger.DB
+	refs int
 }
 
 // Open opens a queue store at the given path.
 func Open(dbPath string) (*Store, error) {
+	path, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if canonical, e := filepath.EvalSymlinks(path); e == nil {
+		path = canonical
+	}
+	sharedQueues.Lock()
+	defer sharedQueues.Unlock()
+	if h := sharedQueues.dbs[path]; h != nil {
+		h.refs++
+		return queueStore(path, h.db), nil
+	}
 	opts := badgerutil.TunedOptions(dbPath, badgerutil.DBRoleTertiary)
 	db, err := badger.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("open queue store: %w", err)
 	}
-	return &Store{db: db}, nil
+	sharedQueues.dbs[path] = &queueHandle{db: db, refs: 1}
+	return queueStore(path, db), nil
+}
+func queueStore(path string, db *badger.DB) *Store {
+	return &Store{db: db, release: func() error {
+		sharedQueues.Lock()
+		defer sharedQueues.Unlock()
+		h := sharedQueues.dbs[path]
+		h.refs--
+		if h.refs == 0 {
+			delete(sharedQueues.dbs, path)
+			return db.Close()
+		}
+		return nil
+	}}
 }
 
 // Close closes the queue store.
 func (s *Store) Close() error {
-	return s.db.Close()
+	s.once.Do(func() {
+		if s.release != nil {
+			s.closeErr = s.release()
+		} else {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
 }
 
 // indexKey builds the scannable secondary index key.
@@ -228,6 +282,12 @@ func (s *Store) EnqueueBatch(jobs []*Job) error {
 // Dequeue atomically claims up to limit pending jobs, changing them to running.
 // Returns jobs sorted by priority (lowest first), then by DateTaken (oldest first).
 func (s *Store) Dequeue(limit int) ([]*Job, error) {
+	return s.DequeueMatching(limit, JobTypes(), nil)
+}
+
+// DequeueMatching claims only jobs of the requested types accepted by keep.
+// Other jobs remain pending for a different on-demand enrichment command.
+func (s *Store) DequeueMatching(limit int, types []JobType, keep func(*Job) bool) ([]*Job, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
@@ -249,7 +309,7 @@ func (s *Store) Dequeue(limit int) ([]*Job, error) {
 	// outnumber the pending work by orders of magnitude. Every dispatch round
 	// was reading and parsing all of them to find a handful of jobs.
 	err := s.db.View(func(txn *badger.Txn) error {
-		for _, jobType := range JobTypes() {
+		for _, jobType := range types {
 			prefix := fmt.Appendf(nil, "%s%s:%s:", prefixIdx, jobType, StatusPending)
 
 			opts := badger.DefaultIteratorOptions
@@ -300,6 +360,9 @@ func (s *Store) Dequeue(limit int) ([]*Job, error) {
 				return json.Unmarshal(val, &job)
 			})
 			if err != nil || job.Status != StatusPending {
+				continue
+			}
+			if keep != nil && !keep(&job) {
 				continue
 			}
 			loaded = append(loaded, jobWithCandidate{job: &job, candidate: c})
@@ -565,6 +628,12 @@ func (s *Store) LoadCheckpoint() (*CheckpointState, error) {
 
 // PurgeCompleted removes all done and skipped jobs and their index/hash keys.
 func (s *Store) PurgeCompleted() error {
+	return s.PurgeCompletedTypes()
+}
+
+// PurgeCompletedTypes preserves the completion ledger for other job types.
+// With no types it purges every completed job, matching PurgeCompleted.
+func (s *Store) PurgeCompletedTypes(types ...JobType) error {
 	// Collect keys to delete.
 	type deleteSet struct {
 		jobKey  []byte
@@ -589,6 +658,18 @@ func (s *Store) PurgeCompleted() error {
 				continue
 			}
 			if job.Status == StatusDone || job.Status == StatusSkipped {
+				if len(types) > 0 {
+					selected := false
+					for _, kind := range types {
+						if job.Type == kind {
+							selected = true
+							break
+						}
+					}
+					if !selected {
+						continue
+					}
+				}
 				ds := deleteSet{
 					jobKey: it.Item().KeyCopy(nil),
 					idxKey: indexKey(job.Type, job.Status, job.Priority, job.ID),

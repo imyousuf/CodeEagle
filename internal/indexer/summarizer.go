@@ -2,10 +2,13 @@ package indexer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"github.com/imyousuf/CodeEagle/pkg/llm"
@@ -18,6 +21,35 @@ type Summarizer struct {
 	store   graph.Store
 	log     func(format string, args ...any)
 	verbose bool
+}
+
+// SummaryDigest identifies the current deterministic inputs to a service
+// summary. Surface-based refresh thresholds belong to the daemon phase; until
+// then identical inputs are reused and changed inputs refresh on demand.
+func SummaryDigest(nodes []*graph.Node) string {
+	var rows [][]string
+	for _, n := range nodes {
+		if n.Properties["generated"] == "true" || (n.FilePath == "" && n.Package == "") {
+			continue
+		}
+		rows = append(rows, []string{n.ID, string(n.Type), n.Name, n.QualifiedName, n.FilePath, n.Package,
+			n.Language, n.Signature, n.DocComment, fmt.Sprint(n.Exported), n.Properties["content_hash"],
+			n.Properties[graph.PropArchRole], n.Properties[graph.PropDesignPattern], n.Properties[graph.PropLayerTag]})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
+	data, _ := json.Marshal(rows)
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+}
+
+// RefreshService reuses an unchanged summary unless force is requested.
+func (s *Summarizer) RefreshService(ctx context.Context, name string, nodes []*graph.Node, force bool) error {
+	if !force {
+		old, err := s.store.GetNode(ctx, graph.NewNodeID("Document", "generated", "summary:"+name))
+		if err == nil && old != nil && old.Properties["input_digest"] == SummaryDigest(nodes) && old.Properties["model"] == s.client.Model() && old.Properties["provider"] == s.client.Provider() && old.Properties["prompt_version"] == "1" {
+			return nil
+		}
+	}
+	return s.SummarizeService(ctx, name, nodes)
 }
 
 // NewSummarizer creates a Summarizer backed by the given LLM client and graph store.
@@ -69,9 +101,14 @@ func (s *Summarizer) SummarizeService(ctx context.Context, serviceName string, n
 		Name:       fmt.Sprintf("Summary: %s", serviceName),
 		DocComment: resp.Content,
 		Properties: map[string]string{
-			"generated": "true",
-			"kind":      "summary",
-			"service":   serviceName,
+			"generated":      "true",
+			"kind":           "summary",
+			"service":        serviceName,
+			"input_digest":   SummaryDigest(nodes),
+			"prompt_version": "1",
+			"model":          s.client.Model(),
+			"provider":       s.client.Provider(),
+			"generated_at":   time.Now().UTC().Format(time.RFC3339),
 		},
 	}
 

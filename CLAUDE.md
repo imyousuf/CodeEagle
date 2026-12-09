@@ -33,7 +33,7 @@ Build and maintain a rich knowledge graph that captures:
   runs of paragraphs. The file's own node keeps its summary, for search
 - Chat logs (assistant histories and sessions, ChatGPT, Slack and Teams
   exports, conversations pasted into text or a PDF), sectioned by day
-- Images: PNG, JPG, GIF, WebP, BMP, TIFF (LLM-described when provider available)
+- Images: PNG, JPG, GIF, WebP, BMP, TIFF (descriptions queued; run `queue run` when a provider is available)
 - Inline doc comments (godoc, JSDoc, Python docstrings)
 - Architecture diagrams (reference/link tracking)
 - CLAUDE.md and similar development guideline files
@@ -108,6 +108,9 @@ codeeagle init [--interactive|-i]       # Initialize project config
 codeeagle config                        # View current configuration
 codeeagle config edit                    # Edit configuration interactively
 codeeagle sync [--full]                 # Sync knowledge graph (incremental or full)
+codeeagle summarize [--package P] [--force] # On-demand service summaries, default branch only
+codeeagle link [--llm]                  # Deterministic links; --llm opts into default-branch model work
+codeeagle queue run                    # Process queued document/image models on the default branch
 codeeagle watch                         # Start watching and building/updating the knowledge graph
 codeeagle worker [--once|--list]        # Watch every registered project and sync the one that changed
 codeeagle worker --project NAME         # ...limited to one project
@@ -382,12 +385,25 @@ ones, so recordings are processed in the order the meetings happened.
 indexed, rather than asking for one `watch` per project. Three things decide
 its shape:
 
-- **A project is the unit, not a directory.** A sync must run from the
-  project's root and against its configuration, because both decide which
-  graph is written and how paths are recorded. The worker therefore shells out
-  to `codeeagle sync` per project rather than indexing in-process: a sync
-  opens a BadgerDB and may talk to a model for minutes, and one project's
-  failure must not stop every other project being watched.
+- **One owner per database.** The worker loads each project's configuration
+  with an explicit root and runs sync in-process, with panic recovery around
+  jobs. It holds the graph and available vector handles for its lifetime.
+  An exclusive flock on the canonical database's `daemon.lock` prevents two
+  configurations from creating competing owners. Clients discover the owner's
+  versioned Unix socket through the database's `daemon.json`; direct access
+  requires acquiring the same lock. Shutdown drains requests, closes handles,
+  then releases the lock. Query, rag, status, sync and public verbs use the
+  socket while MCP graph tools use a read-only graph RPC adapter. Reads share
+  one Badger transaction and report its publication generation. Per-view jobs
+  coalesce for 300 ms; persisted job revisions govern `--fresh` and `wait`.
+  Embeddings, models and relations use a separate background worker.
+  A sync is visible file by file: ordinary files are atomic, while oversized
+  files publish several atomic chunks, each with its own generation.
+  Per-file parse failures are reported while successful files remain queryable;
+  `--fresh` uses the incremental sync's working-tree discovery. Background
+  vector jobs accumulate changed paths; full backfill/cleanup requires an
+  explicit `sync --full`. Provider failures back off from 1 second to 10 minutes,
+  with persisted failure diagnostics exposed in responses and status.
 - **What is watched is the configured repositories, not the registry root.**
   A root may hold far more than it indexes — the home project's root is
   `~` while it indexes four directories under it — and two roots may nest.
@@ -619,7 +635,14 @@ graph:
 agents:
   llm_provider: claude-cli  # claude-cli, anthropic, vertex-ai, baseten, ollama
   model: sonnet             # see docs/models.md for every identifier
-  auto_link: true           # LLM-assisted cross-service edge detection
+  auto_link: true           # queue LLM linking after default-branch sync/watch; run link --llm
+  auto_summarize: false     # optional package-summary background refresh
+  summaries:
+    calls_per_hour: 20
+    daily_budget_usd: 2
+    reserved_per_call_usd: 0.10 # charged before each attempt, including failures
+    settle_seconds: 5
+    debounce_minutes: 30
   # api_key: $(keyring get anthropic.com you@example.com)
   #                          # any provider; expanded like any other value.
   #                          # ANTHROPIC_API_KEY is still read when unset.
@@ -711,7 +734,7 @@ codeeagle/
 │   │   ├── shell/          # Shell parser (tree-sitter bash)
 │   │   ├── terraform/      # Terraform parser (tree-sitter HCL)
 │   │   ├── yaml/           # YAML parser (GHA, Ansible, generic)
-│   │   ├── generic/        # Generic fallback parser for non-code files: summaries, topics, images, directories,
+│   │   ├── generic/        # Generic fallback: raw text, image metadata, cached enrichment, directories,
 │   │   │                   #   section nodes over pkg/kit/extract; the poppler PDF reader (-tags poppler)
 │   │   └── manifest/       # Manifest parser (go.mod, package.json, pyproject.toml, requirements.txt)
 │   ├── faces/              # Face detection & recognition (OpenCV DNN, Caffe SSD + ONNX SFace, agglomerative clustering, KNN classification)
@@ -774,6 +797,27 @@ codeeagle/
 - **Testing:** stdlib `testing` + testify
 
 ## Development Guidelines
+
+### Generative enrichment and the code path
+
+Sync and watch never construct an agents LLM client or call generative models
+for service summaries, LLM linking, topics, or image descriptions. Generic
+parsing publishes raw text/sections and image metadata immediately, replaying
+completed enrichment from the content-hash cache when available. On the default
+branch, package cards and freshness decisions publish without a model, and
+`auto_summarize` queues package refresh intent. `auto_link` persists LLM-link jobs.
+The daemon executes model work in its background lane; feature branches and
+detached checkouts never generate their own summaries. Non-git projects use
+their `default` scope.
+
+Without a daemon, run `summarize [--package P] [--force]`, `link --llm`, and
+`queue run` explicitly on the default branch. Plain `link` is deterministic.
+Package summaries use public-surface freshness decisions, a five-second settle
+delay, thirty-minute debounce, persisted hourly caps and daily reservations;
+body-only edits stay fresh. `--force` bypasses freshness/debounce but retains
+spend limits. Current cards and stale/approximate summary flags are properties
+on package nodes; cards do not change embedding text. See docs/worker.md for
+configuration and accounting. Pattern/architecture summaries are not automatic.
 
 ### Build & Test
 ```bash

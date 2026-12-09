@@ -1,12 +1,43 @@
 package embedded
 
 import (
+	"context"
 	"fmt"
 	"os"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 )
+
+// Include only a published dirty manifest belonging to this checkout.
+func (s *BranchStore) includeDirtyLayer(paths []string) error {
+	v, err := s.WithDirtyLayers(context.Background(), paths)
+	if err == nil {
+		s.readBranches = v.readBranches
+	}
+	return err
+}
+
+// WithDirtyLayers selects only published dirty layers belonging to the current
+// checkout's parent. It is snapshot-aware and never mutates the owner's view.
+func (s *BranchStore) WithDirtyLayers(ctx context.Context, paths []string) (*BranchStore, error) {
+	v := s.View(s.writeBranch, s.readBranches)
+	for _, path := range paths {
+		id, err := gitutil.ResolveIdentity(path)
+		if err != nil {
+			continue
+		}
+		meta, err := layers.NewStore(s.LayerStorage()).RepositoryState(ctx, id.DirtyScope(), id.RepositoryID)
+		if err != nil {
+			return nil, err
+		}
+		if meta.Generation > 0 && (meta.ParentScope == "" || meta.ParentScope == id.CommittedScope()) {
+			v.readBranches = appendScopes([]string{id.DirtyScope()}, v.readBranches...)
+		}
+	}
+	return v, nil
+}
 
 // OpenReadOnly opens a read-only BranchStore using the config. It resolves
 // the DB path, detects the git branch, and returns the store + branch name.
@@ -23,10 +54,17 @@ func OpenReadOnly(cfg *config.Config, repoPaths []string, dbPathOverride string)
 		return nil, "", fmt.Errorf("graph database not found at %s; run 'codeeagle sync' first to build the index", resolvedDBPath)
 	}
 
-	currentBranch, readBranches := gitutil.BuildReadBranches(repoPaths)
+	currentBranch, readBranches, err := gitutil.ResolveReadBranches(repoPaths)
+	if err != nil {
+		return nil, "", err
+	}
 	store, err := NewReadOnlyBranchStore(resolvedDBPath, currentBranch, readBranches)
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store (read-only): %w", err)
+	}
+	if err := store.includeDirtyLayer(repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
 	}
 	return store, currentBranch, nil
 }
@@ -42,10 +80,17 @@ func OpenReadWrite(cfg *config.Config, repoPaths []string, dbPathOverride string
 		return nil, "", fmt.Errorf("no graph database path; run 'codeeagle init' or use --db-path")
 	}
 
-	currentBranch, readBranches := gitutil.BuildReadBranches(repoPaths)
+	currentBranch, readBranches, err := gitutil.ResolveReadBranches(repoPaths)
+	if err != nil {
+		return nil, "", err
+	}
 	store, err := NewBranchStore(resolvedDBPath, currentBranch, readBranches)
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store: %w", err)
+	}
+	if err := store.includeDirtyLayer(repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
 	}
 	return store, currentBranch, nil
 }

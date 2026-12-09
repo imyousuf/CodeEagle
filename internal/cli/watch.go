@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
+	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
 	"github.com/imyousuf/CodeEagle/internal/docs"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
@@ -32,7 +33,6 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/parser/typescript"
 	yamlparser "github.com/imyousuf/CodeEagle/internal/parser/yaml"
 	"github.com/imyousuf/CodeEagle/internal/watcher"
-	"github.com/imyousuf/CodeEagle/pkg/llm"
 
 	// Register LLM and embedding providers so their init() functions run.
 	_ "github.com/imyousuf/CodeEagle/internal/embedding"
@@ -141,24 +141,8 @@ func newWatchCmd() *cobra.Command {
 				Includes:        cfg.RepositoryIncludes(),
 			}
 
-			// Create LLM client if auto-summarize or auto-link is enabled.
-			var llmClient llm.Client
-			if cfg.Agents.AutoSummarize || cfg.Agents.AutoLink {
-				c, err := createLLMClient(cfg)
-				if err != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: LLM client creation failed: %v\n", err)
-				} else {
-					llmClient = c
-					defer llmClient.Close()
-				}
-			}
-
-			// Build linker as post-index hook.
-			var linkerLLM llm.Client
-			if cfg.Agents.AutoLink {
-				linkerLLM = llmClient
-			}
-			lnk := linker.NewLinker(store, linkerLLM, logFn, verbose)
+			// Generative linking is queued separately; this hook is deterministic.
+			lnk := linker.NewLinker(store, nil, logFn, verbose)
 
 			// Open vector store if embedding provider is available.
 			vs, vecErr := openVectorStore(cfg, vectorGraphView(store), currentBranch, logFn)
@@ -173,9 +157,34 @@ func newWatchCmd() *cobra.Command {
 				}
 			}
 
-			// Build post-index hook: linker + vector update.
+			// Watch saves only queue model work; do not rerun global linker
+			// phases or drain the queue for every filesystem event.
+			cardChanges := summaries.Capture(store, paths)
+			queueAfterIndex := func(hookCtx context.Context) error {
+				cardPaths, err := cardChanges.CardPaths(hookCtx)
+				if err != nil {
+					return err
+				}
+				if err := publishPackageCards(hookCtx, cfg, store, paths, cardChanges.Old, false, "", cardPaths, cardChanges.ImporterPaths(), cardChanges.StablePaths()); err != nil {
+					return err
+				}
+				if err := queueModelWork(hookCtx, cfg, store, paths, cardChanges.ChangedPaths()); err != nil {
+					return err
+				}
+				if defaultModelScope(paths, store.WriteBranch()) {
+					if err := runQueueEnrichment(hookCtx, cfg, store, docsProvider, docsCache, logFn, logFn, false); err != nil {
+						return err
+					}
+				}
+				cardChanges.Reset()
+				return nil
+			}
+			// Initial post-index hook: deterministic linker + queue + vectors.
 			postIndexHook := func(hookCtx context.Context) error {
 				if err := lnk.RunAll(hookCtx); err != nil {
+					return err
+				}
+				if err := queueAfterIndex(hookCtx); err != nil {
 					return err
 				}
 				if vs != nil && vs.Available() {
@@ -201,16 +210,15 @@ func newWatchCmd() *cobra.Command {
 				// indexing can find it later and additionally extract who spoke
 				// and what was agreed. It stays in the documents index either way.
 				MarkTranscripts: cfg.Transcripts.Enabled,
-				GraphStore:      store,
+				GraphStore:      cardChanges,
 				ParserRegistry:  registry,
 				WatcherConfig:   wcfg,
 				RepoRoots:       paths,
 				NonGitRoots:     nonGitRoots,
 				Verbose:         verbose,
 				Logger:          logFn,
-				LLMClient:       llmClient,
-				AutoSummarize:   cfg.Agents.AutoSummarize,
 				PostIndexHook:   postIndexHook,
+				PostChangeHook:  queueAfterIndex,
 			})
 
 			// Set up signal handling.
@@ -220,10 +228,14 @@ func newWatchCmd() *cobra.Command {
 			sigCh := make(chan os.Signal, 1)
 			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 			go func() {
-				<-sigCh
-				fmt.Fprintln(output, "\nShutting down...")
-				cancel()
+				select {
+				case <-sigCh:
+					fmt.Fprintln(output, "\nShutting down...")
+					cancel()
+				case <-ctx.Done():
+				}
 			}()
+			defer signal.Stop(sigCh)
 
 			fmt.Fprintf(output, "Watching %d repositories (branch: %s)...\n", len(cfg.Repositories), currentBranch)
 			for _, repo := range cfg.Repositories {

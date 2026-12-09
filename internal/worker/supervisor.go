@@ -78,6 +78,10 @@ type Supervisor struct {
 
 // NewSupervisor prepares a supervisor over the given projects.
 func NewSupervisor(projects []Project, opts Options) *Supervisor {
+	projects = append([]Project(nil), projects...)
+	for i, p := range projects {
+		projects[i] = withWorktrees(context.Background(), p)
+	}
 	if opts.Settle <= 0 {
 		opts.Settle = DefaultSettle
 	}
@@ -127,46 +131,83 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 		budget = watcher.NewBudget(max)
 	}
-	var watchers []*watcher.Watcher
-	for _, p := range s.projects {
-		paths := WatchPaths(p)
-		cfg := watcher.WatcherConfig{
-			Paths:           paths,
-			ExcludePatterns: p.Excludes,
-			Includes:        p.Includes,
-			Logf: func(format string, args ...any) {
-				s.opts.Log("%s: "+format, append([]any{p.Name}, args...)...)
-			},
+	active := map[string]*watcher.Watcher{}
+	defer func() {
+		for _, w := range active {
+			w.Close()
 		}
-		if budget != nil {
-			cfg.Tiering = &watcher.Tiering{HotWindow: s.opts.HotWindow, ScanInterval: s.opts.ScanInterval, Budget: budget}
-		}
-		w, err := watcher.NewWatcher(cfg)
-		if err != nil {
-			return fmt.Errorf("create watcher for %s: %w", p.Name, err)
-		}
-		defer w.Close()
-
-		ch, err := w.Start(ctx)
-		if err != nil {
-			return fmt.Errorf("start watcher for %s: %w", p.Name, err)
-		}
-		watchers = append(watchers, w)
-
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			for ev := range ch {
-				select {
-				case events <- ev.Path:
-				case <-ctx.Done():
-					return
-				}
+	}()
+	refresh := func() error {
+		wanted := map[string]Project{}
+		roots := map[string]string{}
+		for i, p := range s.projects {
+			p = withWorktrees(ctx, p)
+			s.projects[i] = p
+			s.byName[p.Name] = p
+			for _, root := range WatchPaths(p) {
+				key := p.Name + "\x00" + root
+				wanted[key] = p
+				roots[key] = root
 			}
-		}()
-	}
+		}
+		for key, w := range active {
+			if _, ok := wanted[key]; !ok {
+				w.Close()
+				delete(active, key)
+			}
+		}
+		for key, p := range wanted {
+			if active[key] != nil {
+				continue
+			}
+			cfg := watcher.WatcherConfig{
+				Paths:           []string{roots[key]},
+				ExcludePatterns: p.Excludes,
+				Includes:        p.Includes,
+				Logf: func(format string, args ...any) {
+					s.opts.Log("%s: "+format, append([]any{p.Name}, args...)...)
+				},
+			}
+			if budget != nil {
+				cfg.Tiering = &watcher.Tiering{HotWindow: s.opts.HotWindow, ScanInterval: s.opts.ScanInterval, Budget: budget}
+			}
+			w, err := watcher.NewWatcher(cfg)
+			if err != nil {
+				return fmt.Errorf("create watcher for %s: %w", p.Name, err)
+			}
+			ch, err := w.Start(ctx)
+			if err != nil {
+				w.Close()
+				return fmt.Errorf("start watcher for %s: %w", p.Name, err)
+			}
+			active[key] = w
+			s.opts.Log("Watching root %s for %s", roots[key], p.Name)
 
-	last := s.logWatches(watchers, budget, watcher.Stats{}, true)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				for ev := range ch {
+					select {
+					case events <- ev.Path:
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		}
+		return nil
+	}
+	if err := refresh(); err != nil {
+		return err
+	}
+	watchers := func() []*watcher.Watcher {
+		var out []*watcher.Watcher
+		for _, w := range active {
+			out = append(out, w)
+		}
+		return out
+	}
+	last := s.logWatches(watchers(), budget, watcher.Stats{}, true)
 
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
@@ -178,6 +219,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}
 	statsTicker := time.NewTicker(statsEvery)
 	defer statsTicker.Stop()
+	// Only enumerate administrative worktree roots; cold contents still use
+	// the configured scan interval and every root shares the same budget.
+	catalogTicker := time.NewTicker(time.Second)
+	defer catalogTicker.Stop()
 
 	for {
 		select {
@@ -191,13 +236,26 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				s.wg.Wait()
 				return nil
 			}
+			if runner, ok := s.opts.Runner.(ChangeRunner); ok && !Ignored(path) {
+				if p, kind, found := Attribute(s.projects, path); found && kind == KindCode {
+					if err := runner.Change(ctx, *p, p.viewRoot(path), path); err == nil {
+						continue
+					} else {
+						s.opts.Log("Queue %s: %v", path, err)
+					}
+				}
+			}
 			s.onEvent(path)
 
 		case <-ticker.C:
 			s.dispatch(ctx)
 
 		case <-statsTicker.C:
-			last = s.logWatches(watchers, budget, last, false)
+			last = s.logWatches(watchers(), budget, last, false)
+		case <-catalogTicker.C:
+			if err := refresh(); err != nil {
+				s.opts.Log("Refresh worktree watches: %v", err)
+			}
 		}
 	}
 }
@@ -264,7 +322,14 @@ func HumanDuration(d time.Duration) string {
 // transcript directories came to be known to WatchRoots, which only reports,
 // and not to the watcher, which is what actually matters.
 func WatchPaths(p Project) []string {
-	return append(append([]string(nil), p.Repos...), p.TranscriptDirs...)
+	if p.worktrees == nil {
+		p = withWorktrees(context.Background(), p)
+	}
+	paths := append(append([]string(nil), p.Repos...), p.TranscriptDirs...)
+	for root := range p.worktrees {
+		paths = append(paths, root)
+	}
+	return dedupeNested(paths)
 }
 
 func (s *Supervisor) onEvent(path string) {

@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"mime"
@@ -59,6 +60,9 @@ func (h *DocExtractHandler) Handle(ctx context.Context, job *Job) (json.RawMessa
 	content, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
+	}
+	if job.ContentHash != "" && job.ContentHash != fmt.Sprintf("sha256:%x", sha256.Sum256(content)) {
+		return nil, nil
 	}
 
 	// Extract text based on file type.
@@ -118,7 +122,7 @@ func (h *DocExtractHandler) updateNodes(ctx context.Context, job *Job, result *d
 			// Only the file's own node takes the summary. Its sections hold
 			// the file's text, and overwriting them with the summary lost
 			// the words every quote is checked against.
-			if node.Properties["kind"] == "section" {
+			if node.Properties["kind"] == "section" || node.Properties["content_hash"] != job.ContentHash {
 				continue
 			}
 			applyExtraction(ctx, h.store, node, result)
@@ -181,6 +185,9 @@ func (h *ImageDescribeHandler) Handle(ctx context.Context, job *Job) (json.RawMe
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
+	if job.ContentHash != "" && job.ContentHash != fmt.Sprintf("sha256:%x", sha256.Sum256(content)) {
+		return nil, nil
+	}
 
 	// Detect MIME type and downscale.
 	mimeType := detectMIME(relPath)
@@ -225,7 +232,7 @@ func (h *ImageDescribeHandler) updateNodes(ctx context.Context, job *Job, result
 			// Only the file's own node takes the summary. Its sections hold
 			// the file's text, and overwriting them with the summary lost
 			// the words every quote is checked against.
-			if node.Properties["kind"] == "section" {
+			if node.Properties["kind"] == "section" || node.Properties["content_hash"] != job.ContentHash {
 				continue
 			}
 			applyExtraction(ctx, h.store, node, result)

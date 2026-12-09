@@ -5,17 +5,14 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph/memstore"
 	"github.com/imyousuf/CodeEagle/pkg/llm"
 )
 
 func newTestStore(t *testing.T) graph.Store {
 	t.Helper()
-	store, err := embedded.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
+	store := memstore.New()
 	t.Cleanup(func() { store.Close() })
 	return store
 }

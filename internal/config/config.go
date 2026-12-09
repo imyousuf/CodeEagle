@@ -4,6 +4,8 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -419,7 +421,37 @@ type GraphConfig struct {
 }
 
 // AgentsConfig holds AI agent configuration.
+// SummaryConfig bounds optional background model work. Zero values select
+// conservative defaults; auto_summarize remains the opt-in spending switch.
+type SummaryConfig struct {
+	CallsPerHour       int     `mapstructure:"calls_per_hour" yaml:"calls_per_hour,omitempty"`
+	DailyBudgetUSD     float64 `mapstructure:"daily_budget_usd" yaml:"daily_budget_usd,omitempty"`
+	ReservedPerCallUSD float64 `mapstructure:"reserved_per_call_usd" yaml:"reserved_per_call_usd,omitempty"`
+	SettleSeconds      int     `mapstructure:"settle_seconds" yaml:"settle_seconds,omitempty"`
+	DebounceMinutes    int     `mapstructure:"debounce_minutes" yaml:"debounce_minutes,omitempty"`
+}
+
+func (c SummaryConfig) Defaults() SummaryConfig {
+	if c.CallsPerHour == 0 {
+		c.CallsPerHour = 20
+	}
+	if c.DailyBudgetUSD == 0 {
+		c.DailyBudgetUSD = 2
+	}
+	if c.ReservedPerCallUSD == 0 {
+		c.ReservedPerCallUSD = .1
+	}
+	if c.SettleSeconds == 0 {
+		c.SettleSeconds = 5
+	}
+	if c.DebounceMinutes == 0 {
+		c.DebounceMinutes = 30
+	}
+	return c
+}
+
 type AgentsConfig struct {
+	Summaries SummaryConfig `mapstructure:"summaries" yaml:"summaries,omitempty"`
 	// LLMProvider is the LLM provider (anthropic, vertex-ai, openai, ollama).
 	LLMProvider string `mapstructure:"llm_provider" yaml:"llm_provider"`
 	// Model is the model identifier.
@@ -663,11 +695,26 @@ func load(deferSecrets bool) (*Config, error) {
 		}
 	}
 
+	// A configured repository can be read from any of its linked checkouts.
+	// Match common-directory identity, never a coincidentally equal basename.
+	if cwd, err := os.Getwd(); err == nil {
+		if active, err := gitutil.ResolveIdentity(cwd); err == nil {
+			for i, repo := range cfg.Repositories {
+				if configured, err := gitutil.ResolveIdentity(repo.Path); err == nil && configured.CommonDir == active.CommonDir {
+					cfg.Repositories[i].Path = active.Root
+				}
+			}
+		}
+	}
 	return &cfg, nil
 }
 
 // Validate checks that the configuration is valid.
 func (c *Config) Validate() error {
+	limits := c.Agents.Summaries.Defaults()
+	if limits.CallsPerHour < 1 || limits.DailyBudgetUSD <= 0 || math.IsNaN(limits.DailyBudgetUSD) || math.IsInf(limits.DailyBudgetUSD, 0) || math.IsNaN(limits.ReservedPerCallUSD) || math.IsInf(limits.ReservedPerCallUSD, 0) || limits.ReservedPerCallUSD <= 0 || limits.SettleSeconds < 0 || limits.DebounceMinutes < 0 {
+		return fmt.Errorf("summary limits must be positive (settle/debounce may be zero defaults)")
+	}
 	if len(c.Repositories) == 0 {
 		return fmt.Errorf("at least one repository must be configured")
 	}

@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -178,6 +179,7 @@ func TestDocExtractHandler_CacheMiss(t *testing.T) {
 	defer cache.Close()
 
 	filePath := createTestFile(t, "readme.md", "# Getting Started\n\nThis project does amazing things.")
+	contentHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("# Getting Started\n\nThis project does amazing things.")))
 
 	nodeID := graph.NewNodeID(string(graph.NodeDocument), filePath, "readme.md")
 	store.AddNode(context.Background(), &graph.Node{
@@ -185,7 +187,7 @@ func TestDocExtractHandler_CacheMiss(t *testing.T) {
 		Type:     graph.NodeDocument,
 		FilePath: filePath,
 		Properties: map[string]string{
-			"content_hash": "sha256:newdoc",
+			"content_hash": contentHash,
 		},
 	})
 
@@ -201,7 +203,7 @@ func TestDocExtractHandler_CacheMiss(t *testing.T) {
 
 	handler := NewDocExtractHandler(provider, cache, store, nil)
 	job := &Job{
-		ContentHash: "sha256:newdoc",
+		ContentHash: contentHash,
 		FilePaths:   []string{filePath},
 	}
 
@@ -223,7 +225,7 @@ func TestDocExtractHandler_CacheMiss(t *testing.T) {
 	}
 
 	// Verify cache was populated.
-	cached, _ := cache.Check(filePath, "sha256:newdoc")
+	cached, _ := cache.Check(filePath, contentHash)
 	if cached == nil {
 		t.Error("expected cache to be populated")
 	}
@@ -242,7 +244,7 @@ func TestDocExtractHandler_ProviderError(t *testing.T) {
 
 	handler := NewDocExtractHandler(provider, nil, store, nil)
 	job := &Job{
-		ContentHash: "sha256:err",
+		ContentHash: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("Some text content"))),
 		FilePaths:   []string{filePath},
 	}
 
@@ -281,21 +283,22 @@ func TestDocExtractHandler_MultiPath(t *testing.T) {
 	path2 := filepath.Join(dir, "b.md")
 	os.WriteFile(path1, []byte("# Hello"), 0644)
 	os.WriteFile(path2, []byte("# Hello"), 0644)
+	contentHash := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("# Hello")))
 
 	nodeID1 := graph.NewNodeID(string(graph.NodeDocument), path1, "a.md")
 	nodeID2 := graph.NewNodeID(string(graph.NodeDocument), path2, "b.md")
 	store.AddNode(context.Background(), &graph.Node{
 		ID: nodeID1, Type: graph.NodeDocument, FilePath: path1,
-		Properties: map[string]string{"content_hash": "sha256:same"},
+		Properties: map[string]string{"content_hash": contentHash},
 	})
 	store.AddNode(context.Background(), &graph.Node{
 		ID: nodeID2, Type: graph.NodeDocument, FilePath: path2,
-		Properties: map[string]string{"content_hash": "sha256:same"},
+		Properties: map[string]string{"content_hash": contentHash},
 	})
 
 	handler := NewDocExtractHandler(&mockProvider{}, nil, store, nil)
 	job := &Job{
-		ContentHash: "sha256:same",
+		ContentHash: contentHash,
 		FilePaths:   []string{path1, path2},
 	}
 

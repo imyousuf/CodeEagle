@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+func TestSummaryDefaultsAndValidation(t *testing.T) {
+	c := SummaryConfig{}.Defaults()
+	if c.CallsPerHour != 20 || c.DailyBudgetUSD != 2 || c.ReservedPerCallUSD != .1 || c.SettleSeconds != 5 || c.DebounceMinutes != 30 {
+		t.Fatal(c)
+	}
+	cfg := Config{Repositories: []RepositoryConfig{{Path: "fixture"}}}
+	cfg.Agents.Summaries.DailyBudgetUSD = -1
+	if cfg.Validate() == nil {
+		t.Fatal("negative summary budget accepted")
+	}
+}
+
 func TestLoadFromFile(t *testing.T) {
 	// Create a temp directory with .CodeEagle/config.yaml
 	tmpDir := t.TempDir()

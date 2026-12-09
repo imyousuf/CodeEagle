@@ -24,6 +24,7 @@ import (
 //	  chunk:<nodeID>:<n>  json.Marshal(ChunkEntry), HTML-escaped as encoding/json does
 //	  text:<nodeID>       FNV-64a of the node's embedded text, lowercase hex, unpadded, not JSON
 //	  meta:<branch>       json.Marshal(VectorIndexMeta) (the key has no "vec:" prefix)
+//	  cm<NUL>nodeID<NUL>n additive {file_path,text_hash} sidecar, same transaction as chunks
 //	vec.idx               coder/hnsw v0.6.1 Export, keys "<nodeID>:<n>", cosine distance
 //
 // An index written by one release is opened by the next, so any change to
@@ -89,12 +90,43 @@ func TestVecDBFormatIsPinned(t *testing.T) {
 	var got bytes.Buffer
 	for _, kv := range dump {
 		v := kv.value
+		key := kv.key
+		if strings.HasPrefix(key, "emb\x00") || strings.HasPrefix(key, "cm\x00") {
+			key = fmt.Sprintf("%q", key)
+		}
 		if strings.HasPrefix(kv.key, "meta:") {
 			v = metaTimes.ReplaceAllString(v, `"$1":"<masked>"`)
 		}
-		fmt.Fprintf(&got, "%s\t%s\n", kv.key, v)
+		fmt.Fprintf(&got, "%s\t%s\n", key, v)
 	}
 	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		// This activity may extend the format only: every old record must
+		// remain byte-identical; embedding-cache and metadata rows may be added.
+		old, err := os.ReadFile(vecDBGolden)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldSet, newSet := map[string]bool{}, map[string]bool{}
+		for _, line := range strings.Split(string(old), "\n") {
+			if line != "" && !strings.HasPrefix(line, "#") {
+				oldSet[line] = true
+			}
+		}
+		for _, line := range strings.Split(got.String(), "\n") {
+			if line != "" {
+				newSet[line] = true
+			}
+		}
+		for line := range oldSet {
+			if !newSet[line] {
+				t.Fatalf("refusing to rewrite existing golden record: %s", line)
+			}
+		}
+		for line := range newSet {
+			if !oldSet[line] && !strings.HasPrefix(line, `"emb\x00`) && !strings.HasPrefix(line, `"cm\x00`) {
+				t.Fatalf("only cache or chunk-metadata rows may be added: %s", line)
+			}
+		}
 		header := "# vec.db written by Rebuild then Save over goldenNodes(); see format_golden_test.go.\n" +
 			"# Regenerate: UPDATE_GOLDEN=1 go test -race -run TestVecDBFormatIsPinned ./internal/vectorstore/\n"
 		if err := os.MkdirAll(filepath.Dir(vecDBGolden), 0o755); err != nil {
@@ -151,7 +183,7 @@ func TestVecDBFormatIsPinned(t *testing.T) {
 	}
 	for _, k := range keys {
 		switch {
-		case strings.HasPrefix(k, "chunk:"), strings.HasPrefix(k, "text:"), k == "meta:"+testBranch:
+		case strings.HasPrefix(k, "chunk:"), strings.HasPrefix(k, "text:"), strings.HasPrefix(k, "emb\x00"), strings.HasPrefix(k, "cm\x00"), k == "meta:"+testBranch:
 		default:
 			t.Errorf("unexpected key %q", k)
 		}

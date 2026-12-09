@@ -3,8 +3,10 @@ package embedded
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/imyousuf/CodeEagle/internal/badgerutil"
@@ -27,6 +29,9 @@ const (
 // All keys are prefixed with the branch name, enabling N-branch support in a single DB.
 type BranchStore struct {
 	db           *badger.DB
+	notify       *notifications
+	layerRuntime *layerRuntime
+	physical     bool // explicit administrative view; never used by user reads
 	writeBranch  string
 	readBranches []string // ordered by priority; first branch wins for duplicate IDs
 	// path is where this database lives, so an operation taking another
@@ -34,7 +39,10 @@ type BranchStore struct {
 	path string
 	// borrowed marks a view over another store's handle, which that store
 	// owns and closes.
-	borrowed bool
+	borrowed   bool
+	closeOnce  sync.Once
+	closeErr   error
+	afterClose func() error
 }
 
 // View returns a store over the same database with its own write scope and
@@ -44,11 +52,23 @@ type BranchStore struct {
 func (s *BranchStore) View(write string, reads []string) *BranchStore {
 	return &BranchStore{
 		db:           s.db,
+		notify:       s.notify,
+		layerRuntime: s.layerRuntime,
+		physical:     s.physical,
 		writeBranch:  write,
 		readBranches: append([]string(nil), reads...),
 		path:         s.path,
 		borrowed:     true,
 	}
+}
+
+// PhysicalView exposes stored graph rows for administrative inspection, not
+// the synthesized view. It is borrowed and does not own the database handle.
+// Logically retired rows stay hidden while background cleanup removes them.
+func (s *BranchStore) PhysicalView(write string, reads []string) *BranchStore {
+	v := s.View(write, reads)
+	v.physical = true
+	return v
 }
 
 // WithReadScopes returns a view that writes where this store does and also
@@ -66,7 +86,7 @@ func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchS
 	if err != nil {
 		return nil, fmt.Errorf("open badger db: %w", err)
 	}
-	return &BranchStore{db: db, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
+	return &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
 }
 
 // NewReadOnlyBranchStore opens a BadgerDB-backed graph store in read-only mode,
@@ -78,7 +98,7 @@ func NewReadOnlyBranchStore(dbPath, writeBranch string, readBranches []string) (
 	if err != nil {
 		return nil, err
 	}
-	return &BranchStore{db: db, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
+	return &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
 }
 
 // openBadgerReadOnly tries to open BadgerDB in read-only mode. If the WAL needs
@@ -178,7 +198,21 @@ func (s *BranchStore) AddNode(_ context.Context, node *graph.Node) error {
 	if err != nil {
 		return fmt.Errorf("marshal node: %w", err)
 	}
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
+		var changes []fileMutation
+		if old, err := getNodeInTxn(txn, b, node.ID); err == nil {
+			if err := removeFileEntries(txn, b, old.FilePath, old.ID, func(k []byte) { changes = append(changes, fileMutation{key: k, remove: true}) }); err != nil {
+				return err
+			}
+		}
+		if err := putNodeEntries(b, node, func(k, v []byte) { changes = append(changes, fileMutation{key: k, value: v}) }); err != nil {
+			return err
+		}
+		for _, m := range changes {
+			if err := m.apply(txn); err != nil {
+				return err
+			}
+		}
 		if err := txn.Set(nodeKey(b, node.ID), data); err != nil {
 			return err
 		}
@@ -201,7 +235,7 @@ func (s *BranchStore) AddNode(_ context.Context, node *graph.Node) error {
 			}
 		}
 		return nil
-	})
+	}, fileMutation{key: nodeKey(b, node.ID), value: data})
 }
 
 func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
@@ -210,7 +244,7 @@ func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
 	if err != nil {
 		return fmt.Errorf("marshal node: %w", err)
 	}
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		// Read existing node to clean up old indexes if fields changed.
 		old, err := getNodeInTxn(txn, b, node.ID)
 		if err != nil {
@@ -252,14 +286,14 @@ func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
 			}
 		}
 		return nil
-	})
+	}, fileMutation{key: nodeKey(b, node.ID), value: data})
 }
 
 func (s *BranchStore) DeleteNode(_ context.Context, id string) error {
 	b := s.writeBranch
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		return deleteNodeInTxn(txn, b, id)
-	})
+	}, fileMutation{key: nodeKey(b, id), remove: true})
 }
 
 // deleteNodeInTxn removes a node and all its edges within a transaction.
@@ -267,6 +301,17 @@ func deleteNodeInTxn(txn *badger.Txn, branch, id string) error {
 	node, err := getNodeInTxn(txn, branch, id)
 	if err != nil {
 		return err
+	}
+	var indexErr error
+	if err := removeFileEntries(txn, branch, node.FilePath, id, func(key []byte) {
+		if indexErr == nil {
+			indexErr = txn.Delete(key)
+		}
+	}); err != nil {
+		return err
+	}
+	if indexErr != nil {
+		return indexErr
 	}
 	// Delete forward edges (this node as source).
 	edgeIDs, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxEdge, branch, id)))
@@ -303,9 +348,18 @@ func deleteNodeInTxn(txn *badger.Txn, branch, id string) error {
 	return txn.Delete(nodeKey(branch, id))
 }
 
-func (s *BranchStore) GetNode(_ context.Context, id string) (*graph.Node, error) {
+func (s *BranchStore) GetNode(ctx context.Context, id string) (*graph.Node, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		return v.node(ctx, id)
+	}
 	var node *graph.Node
-	err := s.db.View(func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		for _, branch := range s.readBranches {
 			n, err := getNodeInTxn(txn, branch, id)
 			if err == nil {
@@ -334,7 +388,16 @@ func getNodeInTxn(txn *badger.Txn, branch, id string) (*graph.Node, error) {
 	return &node, nil
 }
 
-func (s *BranchStore) QueryNodes(_ context.Context, filter graph.NodeFilter) ([]*graph.Node, error) {
+func (s *BranchStore) QueryNodes(ctx context.Context, filter graph.NodeFilter) ([]*graph.Node, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		return v.nodes(ctx, filter)
+	}
 	seen := make(map[string]struct{})
 	var results []*graph.Node
 
@@ -342,7 +405,7 @@ func (s *BranchStore) QueryNodes(_ context.Context, filter graph.NodeFilter) ([]
 		var nodeIDs []string
 		var useFullScan bool
 
-		err := s.db.View(func(txn *badger.Txn) error {
+		err := s.read(ctx, func(txn *badger.Txn) error {
 			switch {
 			case filter.FilePath != "":
 				ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxFile, branch, filter.FilePath)))
@@ -371,7 +434,7 @@ func (s *BranchStore) QueryNodes(_ context.Context, filter graph.NodeFilter) ([]
 			return nil, err
 		}
 
-		err = s.db.View(func(txn *badger.Txn) error {
+		err = s.read(ctx, func(txn *badger.Txn) error {
 			if useFullScan {
 				return scanBranchNodes(txn, branch, func(node *graph.Node) bool {
 					if _, ok := seen[node.ID]; ok {
@@ -410,24 +473,54 @@ func (s *BranchStore) QueryNodes(_ context.Context, filter graph.NodeFilter) ([]
 
 func (s *BranchStore) AddEdge(_ context.Context, edge *graph.Edge) error {
 	b := s.writeBranch
-	data, err := json.Marshal(edge)
-	if err != nil {
-		return fmt.Errorf("marshal edge: %w", err)
+	if edge == nil {
+		return fmt.Errorf("add edge: nil edge")
 	}
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
+		owner := ""
+		if source, err := getNodeFromBranches(txn, s.readBranches, edge.SourceID); err == nil {
+			owner = source.FilePath
+		}
+		edge := edgeWithOwner(edge, owner)
+		if err := validateIndexComponents(b, edge.ID, edge.Properties[PropOwnerPath]); err != nil {
+			return err
+		}
+		data, err := json.Marshal(edge)
+		if err != nil {
+			return fmt.Errorf("marshal edge: %w", err)
+		}
+		if old, err := getEdgeInTxn(txn, b, edge.ID); err == nil {
+			if err := txn.Delete(indexEdgeKey(b, old.SourceID, old.Type, old.ID)); err != nil {
+				return err
+			}
+			if err := txn.Delete(indexReverseEdgeKey(b, old.TargetID, old.Type, old.ID)); err != nil {
+				return err
+			}
+			if path := old.Properties[PropOwnerPath]; path != "" {
+				if err := txn.Delete(fileIndexKey(prefixOwner, b, path, old.ID)); err != nil {
+					return err
+				}
+			}
+		}
 		if err := txn.Set(edgeKey(b, edge.ID), data); err != nil {
 			return err
 		}
 		if err := txn.Set(indexEdgeKey(b, edge.SourceID, edge.Type, edge.ID), nil); err != nil {
 			return err
 		}
-		return txn.Set(indexReverseEdgeKey(b, edge.TargetID, edge.Type, edge.ID), nil)
+		if err := txn.Set(indexReverseEdgeKey(b, edge.TargetID, edge.Type, edge.ID), nil); err != nil {
+			return err
+		}
+		if path := edge.Properties[PropOwnerPath]; path != "" {
+			return txn.Set(fileIndexKey(prefixOwner, b, path, edge.ID), nil)
+		}
+		return nil
 	})
 }
 
 func (s *BranchStore) DeleteEdge(_ context.Context, id string) error {
 	b := s.writeBranch
-	return s.db.Update(func(txn *badger.Txn) error {
+	return s.updateTracked(func(txn *badger.Txn) error {
 		return deleteEdgeInTxn(txn, b, id)
 	})
 }
@@ -446,14 +539,28 @@ func deleteEdgeInTxn(txn *badger.Txn, branch, id string) error {
 	}
 	_ = txn.Delete(indexEdgeKey(branch, edge.SourceID, edge.Type, edge.ID))
 	_ = txn.Delete(indexReverseEdgeKey(branch, edge.TargetID, edge.Type, edge.ID))
+	if owner := edge.Properties[PropOwnerPath]; owner != "" {
+		if err := txn.Delete(fileIndexKey(prefixOwner, branch, owner, id)); err != nil {
+			return err
+		}
+	}
 	return txn.Delete(edgeKey(branch, id))
 }
 
-func (s *BranchStore) GetEdges(_ context.Context, nodeID string, edgeType graph.EdgeType) ([]*graph.Edge, error) {
+func (s *BranchStore) GetEdges(ctx context.Context, nodeID string, edgeType graph.EdgeType) ([]*graph.Edge, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		return v.edges(ctx, nodeID, edgeType)
+	}
 	seen := make(map[string]struct{})
 	var results []*graph.Edge
 
-	err := s.db.View(func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		for _, branch := range s.readBranches {
 			fwdPrefix := buildEdgeIndexPrefix(prefixIdxEdge, branch, nodeID, edgeType)
 			fwdIDs, err := scanIndexPrefix(txn, fwdPrefix)
@@ -483,9 +590,43 @@ func (s *BranchStore) GetEdges(_ context.Context, nodeID string, edgeType graph.
 	return results, err
 }
 
-func (s *BranchStore) GetNeighbors(_ context.Context, nodeID string, edgeType graph.EdgeType, direction graph.Direction) ([]*graph.Node, error) {
+func (s *BranchStore) GetNeighbors(ctx context.Context, nodeID string, edgeType graph.EdgeType, direction graph.Direction) ([]*graph.Node, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		edges, err := v.edges(ctx, nodeID, edgeType)
+		if err != nil {
+			return nil, err
+		}
+		var out []*graph.Node
+		seen := map[string]bool{}
+		for _, e := range edges {
+			var ids []string
+			if e.SourceID == nodeID && (direction == graph.Outgoing || direction == graph.Both) {
+				ids = append(ids, e.TargetID)
+			}
+			if e.TargetID == nodeID && (direction == graph.Incoming || direction == graph.Both) {
+				ids = append(ids, e.SourceID)
+			}
+			for _, id := range ids {
+				if seen[id] {
+					continue
+				}
+				seen[id] = true
+				n, err := v.node(ctx, id)
+				if err == nil {
+					out = append(out, n)
+				}
+			}
+		}
+		return out, nil
+	}
 	var results []*graph.Node
-	err := s.db.View(func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		seen := make(map[string]struct{})
 
 		for _, branch := range s.readBranches {
@@ -555,41 +696,53 @@ func getNodeFromBranches(txn *badger.Txn, branches []string, id string) (*graph.
 	return nil, fmt.Errorf("node %s not found in any branch", id)
 }
 
-func (s *BranchStore) DeleteByFile(_ context.Context, filePath string) error {
-	b := s.writeBranch
-	// Collect all node IDs for the file in the write branch, then delete in batches.
-	var nodeIDs []string
-	err := s.db.View(func(txn *badger.Txn) error {
-		ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxFile, b, filePath)))
-		if err != nil {
-			return err
-		}
-		nodeIDs = ids
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, id := range nodeIDs {
-		err := s.db.Update(func(txn *badger.Txn) error {
-			return deleteNodeInTxn(txn, b, id)
-		})
-		if err != nil {
-			return fmt.Errorf("delete node %s for file %s: %w", id, filePath, err)
-		}
-	}
-	return nil
+func (s *BranchStore) DeleteByFile(ctx context.Context, filePath string) error {
+	return s.ReplaceFile(ctx, filePath, nil, nil)
 }
 
-func (s *BranchStore) Stats(_ context.Context) (*graph.GraphStats, error) {
+func (s *BranchStore) Stats(ctx context.Context) (*graph.GraphStats, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
 	stats := &graph.GraphStats{
 		NodesByType: make(map[graph.NodeType]int64),
 		EdgesByType: make(map[graph.EdgeType]int64),
 	}
+	if v != nil {
+		nodes, err := v.nodes(ctx, graph.NodeFilter{})
+		if err != nil {
+			return nil, err
+		}
+		visible := make(map[string]bool, len(nodes))
+		for _, n := range nodes {
+			visible[n.ID] = true
+		}
+		// Stats owns these decoded nodes and never returns them. Reuse them
+		// for subsequent reads of this snapshot, returning copies to callers.
+		if snapshot, ok := ctx.Value(snapshotKey{}).(snapshotTxn); ok && snapshot.db == s.db {
+			snapshot.nodes[v] = nodes
+		}
+		edges, err := v.edgesWithNodes(ctx, "", "", visible)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range nodes {
+			stats.NodeCount++
+			stats.NodesByType[n.Type]++
+		}
+		for _, e := range edges {
+			stats.EdgeCount++
+			stats.EdgesByType[e.Type]++
+		}
+		return stats, nil
+	}
 	seenNodes := make(map[string]struct{})
 	seenEdges := make(map[string]struct{})
 
-	err := s.db.View(func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		for _, branch := range s.readBranches {
 			// Count nodes.
 			if err := scanBranchNodes(txn, branch, func(node *graph.Node) bool {
@@ -636,7 +789,13 @@ func (s *BranchStore) Close() error {
 	if s.borrowed {
 		return nil
 	}
-	return s.db.Close()
+	s.closeOnce.Do(func() {
+		s.closeErr = s.db.Close()
+		if s.afterClose != nil {
+			s.closeErr = errors.Join(s.closeErr, s.afterClose())
+		}
+	})
+	return s.closeErr
 }
 
 // DeleteByBranch removes all keys belonging to the given branch from the DB.
@@ -651,9 +810,16 @@ func (s *BranchStore) DeleteByBranch(branch string) error {
 		prefixIdxEdge + branch + ":",
 		prefixIdxReverseEdge + branch + ":",
 		prefixIdxRole + branch + ":",
+		string(fileIndexKey(prefixRef, branch)),
+		string(fileIndexKey(prefixSym, branch)),
+		string(fileIndexKey(prefixOwner, branch)),
+		string(sharedKey("sn", branch)),
+		string(sharedKey("sf", branch)),
+		string(sharedKey("se", branch)),
+		string(sharedKey("ef", branch)),
 	}
 	for _, prefix := range prefixes {
-		if err := s.deleteKeysByPrefix([]byte(prefix)); err != nil {
+		if err := s.View(branch, []string{branch}).deleteKeysByPrefix([]byte(prefix)); err != nil {
 			return fmt.Errorf("delete branch %s prefix %s: %w", branch, prefix, err)
 		}
 	}
@@ -688,7 +854,7 @@ func (s *BranchStore) deleteKeysByPrefix(prefix []byte) error {
 			end = len(keys)
 		}
 		batch := keys[i:end]
-		err := s.db.Update(func(txn *badger.Txn) error {
+		err := s.update(func(txn *badger.Txn) error {
 			for _, key := range batch {
 				if err := txn.Delete(key); err != nil {
 					return err
@@ -703,7 +869,8 @@ func (s *BranchStore) deleteKeysByPrefix(prefix []byte) error {
 	return nil
 }
 
-// ListBranches discovers unique branch names present in the DB by scanning node key prefixes.
+// ListBranches discovers physical graph and manifest scopes. This administrative
+// inventory is unmasked; it is not a projection of a caller's view stack.
 func (s *BranchStore) ListBranches() ([]string, error) {
 	branchSet := make(map[string]struct{})
 	err := s.db.View(func(txn *badger.Txn) error {
@@ -718,6 +885,15 @@ func (s *BranchStore) ListBranches() ([]string, error) {
 			rest := key[len(prefixNode):]
 			if idx := strings.Index(rest, ":"); idx > 0 {
 				branchSet[rest[:idx]] = struct{}{}
+			}
+		}
+		opts.Prefix = []byte("lm\x00")
+		manifests := txn.NewIterator(opts)
+		defer manifests.Close()
+		for manifests.Seek(opts.Prefix); manifests.ValidForPrefix(opts.Prefix); manifests.Next() {
+			scope := strings.TrimSuffix(string(manifests.Item().Key()[len(opts.Prefix):]), "\x00")
+			if scope != "" && !strings.ContainsRune(scope, 0) {
+				branchSet[scope] = struct{}{}
 			}
 		}
 		return nil
@@ -773,7 +949,9 @@ const MinIDPrefix = 4
 // characters of its ID rather than all twenty-four. A node present in several
 // scopes is returned once, from the first. More than one result means the
 // prefix is ambiguous and the caller should ask for more of it.
-func (s *BranchStore) ResolvePrefix(_ context.Context, prefix string, limit int) ([]*graph.Node, error) {
+func (s *BranchStore) ResolvePrefix(ctx context.Context, prefix string, limit int) ([]*graph.Node, error) {
+	ctx, done := s.snapshotContext(ctx)
+	defer done()
 	prefix = strings.ToLower(strings.TrimSpace(prefix))
 	if len(prefix) < MinIDPrefix {
 		return nil, fmt.Errorf("an ID prefix needs at least %d characters", MinIDPrefix)
@@ -781,9 +959,29 @@ func (s *BranchStore) ResolvePrefix(_ context.Context, prefix string, limit int)
 	if limit <= 0 {
 		limit = 10
 	}
+	v, err := s.layerView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		nodes, err := v.nodes(ctx, graph.NodeFilter{})
+		if err != nil {
+			return nil, err
+		}
+		var out []*graph.Node
+		for _, n := range nodes {
+			if strings.HasPrefix(n.ID, prefix) {
+				out = append(out, n)
+				if len(out) == limit {
+					break
+				}
+			}
+		}
+		return out, nil
+	}
 	seen := make(map[string]bool)
 	var out []*graph.Node
-	err := s.db.View(func(txn *badger.Txn) error {
+	err = s.read(ctx, func(txn *badger.Txn) error {
 		for _, branch := range s.readBranches {
 			scan := []byte(prefixNode + branch + ":" + prefix)
 			opts := badger.DefaultIteratorOptions

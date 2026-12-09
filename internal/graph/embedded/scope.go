@@ -95,6 +95,7 @@ type RescopeResult struct {
 var keyScopePrefixes = []string{
 	prefixNode, prefixEdge, prefixIdxType, prefixIdxFile,
 	prefixIdxPkg, prefixIdxEdge, prefixIdxReverseEdge, prefixIdxRole,
+	prefixRef, prefixSym, prefixOwner,
 }
 
 // meetingScopeTypes are the node types a meeting corpus may consist of.
@@ -195,7 +196,11 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 	result := &RescopeResult{From: from, To: to}
 
 	for _, prefix := range keyScopePrefixes {
-		srcPrefix := []byte(prefix + from + ":")
+		separator := ":"
+		if strings.HasSuffix(prefix, "\x00") {
+			separator = "\x00"
+		}
+		srcPrefix := []byte(prefix + from + separator)
 
 		// Collect first, then write: mutating while iterating a Badger
 		// transaction is not safe, and the batches must stay small enough to
@@ -216,9 +221,9 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 				if err != nil {
 					return err
 				}
-				rest := strings.TrimPrefix(string(key), prefix+from+":")
+				rest := strings.TrimPrefix(string(key), prefix+from+separator)
 				pending = append(pending, kv{
-					key: []byte(prefix + to + ":" + rest),
+					key: []byte(prefix + to + separator + rest),
 					val: val,
 				})
 			}
@@ -238,7 +243,7 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 			end := min(start+batchSize, len(pending))
 			batch := pending[start:end]
 
-			err := s.db.Update(func(txn *badger.Txn) error {
+			err := s.View(to, []string{to}).update(func(txn *badger.Txn) error {
 				for _, e := range batch {
 					if _, err := txn.Get(e.key); err == nil {
 						// Already present under the target scope; leave it.
@@ -261,10 +266,10 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 		// run leaves duplicates rather than losing data.
 		for start := 0; start < len(pending); start += batchSize {
 			end := min(start+batchSize, len(pending))
-			err := s.db.Update(func(txn *badger.Txn) error {
+			err := s.View(from, []string{from}).update(func(txn *badger.Txn) error {
 				for i := start; i < end; i++ {
-					rest := strings.TrimPrefix(string(pending[i].key), prefix+to+":")
-					if err := txn.Delete([]byte(prefix + from + ":" + rest)); err != nil {
+					rest := strings.TrimPrefix(string(pending[i].key), prefix+to+separator)
+					if err := txn.Delete([]byte(prefix + from + separator + rest)); err != nil {
 						return err
 					}
 				}
@@ -290,10 +295,17 @@ func OpenReadWriteWithScopes(cfg *config.Config, repoPaths []string, dbPathOverr
 	if path == "" {
 		return nil, "", fmt.Errorf("no graph database path; run 'codeeagle init' or use --db-path")
 	}
-	current, read := gitutil.BuildReadBranches(repoPaths)
+	current, read, err := gitutil.ResolveReadBranches(repoPaths)
+	if err != nil {
+		return nil, "", err
+	}
 	store, err := NewBranchStore(path, current, appendScopes(read, extra...))
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store: %w", err)
+	}
+	if err := store.includeDirtyLayer(repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
 	}
 	return store, current, nil
 }
@@ -308,10 +320,17 @@ func OpenReadOnlyWithScopes(cfg *config.Config, repoPaths []string, dbPathOverri
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil, "", fmt.Errorf("graph database not found at %s; run 'codeeagle sync' first to build the index", path)
 	}
-	current, read := gitutil.BuildReadBranches(repoPaths)
+	current, read, err := gitutil.ResolveReadBranches(repoPaths)
+	if err != nil {
+		return nil, "", err
+	}
 	store, err := NewReadOnlyBranchStore(path, current, appendScopes(read, extra...))
 	if err != nil {
 		return nil, "", fmt.Errorf("open graph store (read-only): %w", err)
+	}
+	if err := store.includeDirtyLayer(repoPaths); err != nil {
+		store.Close()
+		return nil, "", err
 	}
 	return store, current, nil
 }

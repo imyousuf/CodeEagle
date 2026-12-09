@@ -20,6 +20,19 @@ CodeEagle silently skips any file without a registered language parser. Files li
 
 ## Architecture
 
+### Current execution boundary
+
+The generic parser never calls a model. It publishes raw text, extracted
+document sections, image metadata and directory nodes, and can reuse completed
+content-hash cache results. A default-branch sync/watch queues uncached topic and
+image work in the persistent enrichment queue. Run `codeeagle queue run` on that
+checkout to execute document/image handlers (including image downscaling) and
+publish summaries/topics. Non-git projects use their `default` scope. Feature
+branches and detached checkouts do not enqueue or run generative enrichment.
+Queued work whose file/graph content hash has changed cannot overwrite newer
+indexed content. The pipeline below describes the combined parse-and-enrich
+flow; model stages occur in the explicit queue command, not inside parsing.
+
 ### Unified Pipeline
 
 Every non-code file flows through one pipeline:
@@ -34,15 +47,15 @@ File changed (watcher/sync)
   ├─ Check content hash in BadgerDB → unchanged? skip
   │
   ├─ Text-based file?
-  │   └─ Read raw text (large files → LLM summarization, not skipping)
+  │   └─ Read raw text immediately (large-file model work is deferred)
   │       └─ docs LLM configured?
-  │           ├─ Yes → LLM topic extraction → enriched DocComment + NodeTopic nodes
+  │           ├─ Yes → queue doc-extract; queue run later publishes summary + topics
   │           └─ No  → raw text as DocComment (still useful for RAG)
   │
   ├─ Image file?
-  │   └─ Read + downscale (longest edge → max_resolution)
+  │   └─ Publish image metadata (downscale later in the queue handler)
   │       ├─ docs LLM configured?
-  │       │   ├─ Yes → multimodal LLM → description + topics → DocComment + NodeTopic nodes
+  │       │   ├─ Yes → queue image-describe; queue run later publishes description + topics
   │       │   └─ No  → metadata-only DocComment (filename, dims)
   │       │
   │       └─ faces enabled? (OpenCV)

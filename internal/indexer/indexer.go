@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/transcript"
 	"github.com/imyousuf/CodeEagle/internal/watcher"
@@ -18,19 +20,31 @@ import (
 	"github.com/imyousuf/CodeEagle/pkg/llm"
 )
 
+// fileReplacer is an optional store capability. Keep it local until a kit
+// release needs this contract; stores implementing graph.Store alone retain
+// the per-node fallback.
+type fileReplacer interface {
+	ReplaceFile(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error
+}
+
 // IndexerConfig holds configuration for the Indexer.
 type IndexerConfig struct {
-	GraphStore     graph.Store
-	ParserRegistry *parser.Registry
-	WatcherConfig  *watcher.WatcherConfig
-	RepoRoots      []string        // repository root paths for abs→rel path conversion
-	NonGitRoots    map[string]bool // non-git repo roots that need basename prefix in relative paths
-	Verbose        bool
-	Logger         func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
-	LLMClient      llm.Client                       // optional LLM client for auto-summarization
-	AutoSummarize  bool                             // enable post-index LLM summarization
-	PostIndexHook  func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
-	ShowProgress   bool                             // show progress bars during sync/index (independent of Verbose)
+	LayerStore        *embedded.BranchStore
+	LayerConfigHash   string
+	LayerBranch       string
+	BeforeMainPublish func(context.Context, embedded.MainBatch) error
+	GraphStore        graph.Store
+	ParserRegistry    *parser.Registry
+	WatcherConfig     *watcher.WatcherConfig
+	RepoRoots         []string        // repository root paths for abs→rel path conversion
+	NonGitRoots       map[string]bool // non-git repo roots that need basename prefix in relative paths
+	Verbose           bool
+	Logger            func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
+	LLMClient         llm.Client                       // optional client for explicit RunSummarization calls only
+	AutoSummarize     bool                             // legacy opt-in for explicit RunSummarization; never run by Start
+	PostIndexHook     func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
+	PostChangeHook    func(ctx context.Context) error  // optional model-free hook after a successful watch event
+	ShowProgress      bool                             // show progress bars during sync/index (independent of Verbose)
 	// MarkTranscripts records, on a document that turns out to be a meeting
 	// transcript, that it is one.
 	//
@@ -53,25 +67,32 @@ type IndexStats struct {
 
 // Indexer orchestrates file parsing and knowledge graph updates.
 type Indexer struct {
-	store           graph.Store
-	registry        *parser.Registry
-	wcfg            *watcher.WatcherConfig
-	matcher         *watcher.GitIgnoreMatcher
-	repoRoots       []string
-	nonGitRoots     map[string]bool // non-git repo roots needing basename prefix
-	verbose         bool
-	showProgress    bool
-	log             func(format string, args ...any)
-	llmClient       llm.Client
-	autoSummarize   bool
-	markTranscripts bool
-	postIndexHook   func(ctx context.Context) error
+	layerStore        *embedded.BranchStore
+	layerConfigHash   string
+	layerBranch       string
+	beforeMainPublish func(context.Context, embedded.MainBatch) error
+	store             graph.Store
+	registry          *parser.Registry
+	wcfg              *watcher.WatcherConfig
+	matcher           *watcher.GitIgnoreMatcher
+	repoRoots         []string
+	recordedRoots     []string        // stable main-checkout roots paired with read roots
+	nonGitRoots       map[string]bool // non-git repo roots needing basename prefix
+	verbose           bool
+	showProgress      bool
+	log               func(format string, args ...any)
+	llmClient         llm.Client
+	autoSummarize     bool
+	markTranscripts   bool
+	postIndexHook     func(ctx context.Context) error
+	postChangeHook    func(ctx context.Context) error
 
 	mu           sync.Mutex
 	filesIndexed int
 	errors       []string
 	lastIndex    time.Time
 	changedFiles map[string]struct{} // tracks relative paths of files changed since last reset
+	fileFailures map[string]error    // absolute paths; successful indexing clears a failure
 }
 
 // NewIndexer creates a new Indexer with the given configuration.
@@ -100,21 +121,35 @@ func NewIndexer(cfg IndexerConfig) *Indexer {
 		}
 	}
 
+	recorded := append([]string(nil), cfg.RepoRoots...)
+	for i, root := range cfg.RepoRoots {
+		if _, err := gitutil.ResolveIdentity(root); err == nil {
+			if main, err := gitutil.MainWorktreeRoot(root); err == nil {
+				recorded[i] = main
+			}
+		}
+	}
 	return &Indexer{
-		store:           cfg.GraphStore,
-		registry:        cfg.ParserRegistry,
-		wcfg:            cfg.WatcherConfig,
-		matcher:         matcher,
-		repoRoots:       cfg.RepoRoots,
-		nonGitRoots:     cfg.NonGitRoots,
-		verbose:         cfg.Verbose,
-		showProgress:    cfg.ShowProgress,
-		log:             logFn,
-		llmClient:       cfg.LLMClient,
-		autoSummarize:   cfg.AutoSummarize,
-		markTranscripts: cfg.MarkTranscripts,
-		postIndexHook:   cfg.PostIndexHook,
-		changedFiles:    make(map[string]struct{}),
+		layerStore:        cfg.LayerStore,
+		layerConfigHash:   cfg.LayerConfigHash,
+		layerBranch:       cfg.LayerBranch,
+		beforeMainPublish: cfg.BeforeMainPublish,
+		store:             cfg.GraphStore,
+		registry:          cfg.ParserRegistry,
+		wcfg:              cfg.WatcherConfig,
+		matcher:           matcher,
+		repoRoots:         cfg.RepoRoots,
+		recordedRoots:     recorded,
+		nonGitRoots:       cfg.NonGitRoots,
+		verbose:           cfg.Verbose,
+		showProgress:      cfg.ShowProgress,
+		log:               logFn,
+		llmClient:         cfg.LLMClient,
+		autoSummarize:     cfg.AutoSummarize,
+		markTranscripts:   cfg.MarkTranscripts,
+		postIndexHook:     cfg.PostIndexHook,
+		postChangeHook:    cfg.PostChangeHook,
+		changedFiles:      make(map[string]struct{}),
 	}
 }
 
@@ -147,7 +182,20 @@ func (idx *Indexer) ChangedFiles() []string {
 // ensure unique identity across directories.
 // If no repo root matches, the path is returned as-is.
 func (idx *Indexer) toRelativePath(absPath string) string {
-	return GraphPath(idx.repoRoots, idx.nonGitRoots, absPath)
+	for i, root := range idx.repoRoots {
+		rel, err := filepath.Rel(root, absPath)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if idx.nonGitRoots[root] || len(idx.repoRoots) > 1 {
+				recorded := root
+				if i < len(idx.recordedRoots) {
+					recorded = idx.recordedRoots[i]
+				}
+				return filepath.Join(filepath.Base(recorded), rel)
+			}
+			return rel
+		}
+	}
+	return absPath
 }
 
 // GraphPath returns the path a file at absPath is recorded under in the graph,
@@ -191,7 +239,8 @@ func (idx *Indexer) IndexFile(ctx context.Context, filePath string) error {
 // using the provided timestamp as UpdatedAt for all nodes.
 // filePath must be an absolute path. It is converted to a relative path before
 // passing to the parser and graph store.
-func (idx *Indexer) IndexFileWithTimestamp(ctx context.Context, filePath string, updatedAt time.Time) error {
+func (idx *Indexer) IndexFileWithTimestamp(ctx context.Context, filePath string, updatedAt time.Time) (indexErr error) {
+	defer func() { idx.recordFileOutcome(filePath, indexErr) }()
 	p, ok := idx.registry.ParserForFile(filePath)
 	if !ok {
 		return nil // no parser for this file
@@ -307,23 +356,35 @@ func (idx *Indexer) indexContent(ctx context.Context, filePath string, content [
 		}
 	}
 
-	// Delete old nodes for this file to support incremental updates.
-	if err := idx.store.DeleteByFile(ctx, relPath); err != nil {
-		return fmt.Errorf("delete old nodes for %s: %w", relPath, err)
+	// Prepare timestamps before publishing the parsed file.
+	// Parser edges belong to this file even when both endpoints are shared
+	// package nodes. Preserve that ownership on the per-node fallback too.
+	for _, edge := range result.Edges {
+		if edge.Properties == nil {
+			edge.Properties = make(map[string]string)
+		}
+		edge.Properties["owner_path"] = relPath
 	}
-
-	// Add new nodes with UpdatedAt timestamp.
 	for _, node := range result.Nodes {
 		node.UpdatedAt = updatedAt
-		if err := idx.store.AddNode(ctx, node); err != nil {
-			return fmt.Errorf("add node %s: %w", node.ID, err)
-		}
 	}
-
-	// Add new edges.
-	for _, edge := range result.Edges {
-		if err := idx.store.AddEdge(ctx, edge); err != nil {
-			return fmt.Errorf("add edge %s: %w", edge.ID, err)
+	if replacer, ok := idx.store.(fileReplacer); ok {
+		if err := replacer.ReplaceFile(ctx, relPath, result.Nodes, result.Edges); err != nil {
+			return fmt.Errorf("replace file %s: %w", relPath, err)
+		}
+	} else {
+		if err := idx.store.DeleteByFile(ctx, relPath); err != nil {
+			return fmt.Errorf("delete old nodes for %s: %w", relPath, err)
+		}
+		for _, node := range result.Nodes {
+			if err := idx.store.AddNode(ctx, node); err != nil {
+				return fmt.Errorf("add node %s: %w", node.ID, err)
+			}
+		}
+		for _, edge := range result.Edges {
+			if err := idx.store.AddEdge(ctx, edge); err != nil {
+				return fmt.Errorf("add edge %s: %w", edge.ID, err)
+			}
 		}
 	}
 
@@ -437,7 +498,7 @@ func (idx *Indexer) IndexDirectory(ctx context.Context, dirPath string) error {
 
 	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil // skip inaccessible entries
+			return err
 		}
 
 		// Check context cancellation.
@@ -464,9 +525,7 @@ func (idx *Indexer) IndexDirectory(ctx context.Context, dirPath string) error {
 		}
 
 		if err := idx.IndexFileWithTimestamp(ctx, path, info.ModTime()); err != nil {
-			idx.mu.Lock()
-			idx.errors = append(idx.errors, fmt.Sprintf("%s: %v", path, err))
-			idx.mu.Unlock()
+			idx.warnFileFailure(path, err)
 			// Continue indexing other files.
 		}
 
@@ -538,11 +597,6 @@ func (idx *Indexer) Start(ctx context.Context) error {
 			stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal, elapsed)
 	}
 
-	// Run auto-summarization if configured (full index: all groups).
-	if idx.autoSummarize && idx.llmClient != nil {
-		idx.runSummarization(ctx, nil)
-	}
-
 	// Run post-index hook (e.g., cross-service linker).
 	if idx.postIndexHook != nil {
 		if err := idx.postIndexHook(ctx); err != nil {
@@ -577,12 +631,15 @@ func (idx *Indexer) Start(ctx context.Context) error {
 }
 
 func (idx *Indexer) handleEvent(ctx context.Context, evt watcher.Event) {
+	changed := false
 	switch evt.Op {
 	case watcher.Create, watcher.Write:
 		if err := idx.IndexFileWithTimestamp(ctx, evt.Path, time.Now()); err != nil {
 			idx.mu.Lock()
 			idx.errors = append(idx.errors, fmt.Sprintf("index %s: %v", evt.Path, err))
 			idx.mu.Unlock()
+		} else {
+			changed = true
 		}
 	case watcher.Remove, watcher.Rename:
 		relPath := idx.toRelativePath(evt.Path)
@@ -590,6 +647,13 @@ func (idx *Indexer) handleEvent(ctx context.Context, evt watcher.Event) {
 			idx.mu.Lock()
 			idx.errors = append(idx.errors, fmt.Sprintf("delete %s: %v", relPath, err))
 			idx.mu.Unlock()
+		} else {
+			changed = true
+		}
+	}
+	if changed && idx.postChangeHook != nil {
+		if err := idx.postChangeHook(ctx); err != nil {
+			idx.log("Warning: post-change hook failed: %v", err)
 		}
 	}
 }
@@ -601,11 +665,19 @@ func (idx *Indexer) Stats() IndexStats {
 		FilesIndexed:  idx.filesIndexed,
 		LastIndexTime: idx.lastIndex,
 		Errors:        make([]string, len(idx.errors)),
+		// Exact totals require a graph scan; -1 explicitly means unavailable.
+		NodesTotal: -1,
+		EdgesTotal: -1,
 	}
 	copy(stats.Errors, idx.errors)
 	idx.mu.Unlock()
 
-	// Get graph stats.
+	return stats
+}
+
+// FullStats adds exact graph totals for explicit diagnostics, off the sync path.
+func (idx *Indexer) FullStats() IndexStats {
+	stats := idx.Stats()
 	ctx := context.Background()
 	if gs, err := idx.store.Stats(ctx); err == nil {
 		stats.NodesTotal = gs.NodeCount
@@ -615,8 +687,8 @@ func (idx *Indexer) Stats() IndexStats {
 	return stats
 }
 
-// RunSummarization runs LLM-assisted summarization if auto-summarize is enabled
-// and an LLM client is available. Safe to call externally after sync operations.
+// RunSummarization explicitly runs service summaries with the configured client.
+// Sync and watch never call this method; automatic work is queued by the CLI.
 // It scopes summarization to groups affected by changed files.
 func (idx *Indexer) RunSummarization(ctx context.Context) {
 	if idx.autoSummarize && idx.llmClient != nil {
@@ -625,7 +697,7 @@ func (idx *Indexer) RunSummarization(ctx context.Context) {
 }
 
 // runSummarization queries all nodes, groups them by top-level directory,
-// and uses the LLM to generate per-service and codebase-wide summaries.
+// and uses the LLM to generate per-service summaries on demand.
 // If changedFiles is non-nil, only groups containing changed files are summarized.
 // Pass nil to summarize all groups (e.g., after a full index).
 func (idx *Indexer) runSummarization(ctx context.Context, changedFiles []string) {
@@ -664,7 +736,13 @@ func (idx *Indexer) runSummarization(ctx context.Context, changedFiles []string)
 	summarizer := NewSummarizer(idx.llmClient, idx.store, idx.log, idx.verbose)
 
 	// Summarize each top-level directory group as a "service".
-	groups := GroupNodesByTopDir(allNodes, basePaths)
+	var sourceNodes []*graph.Node
+	for _, n := range allNodes {
+		if n.Properties["generated"] != "true" && (n.FilePath != "" || n.Package != "") {
+			sourceNodes = append(sourceNodes, n)
+		}
+	}
+	groups := GroupNodesByTopDir(sourceNodes, basePaths)
 	for groupName, nodes := range groups {
 		// Skip groups unaffected by changes (when scoping is active).
 		if affectedGroups != nil {
@@ -681,18 +759,6 @@ func (idx *Indexer) runSummarization(ctx context.Context, changedFiles []string)
 		if err := summarizer.SummarizeService(ctx, groupName, nodes); err != nil {
 			idx.log("Summarization of %s failed: %v", groupName, err)
 		}
-		// Architecture analysis per service group.
-		if err := summarizer.SummarizeArchitecture(ctx, groupName, nodes); err != nil {
-			idx.log("Architecture analysis of %s failed: %v", groupName, err)
-		}
-	}
-
-	// Summarize overall patterns.
-	if idx.verbose {
-		idx.log("  Summarizing codebase patterns...")
-	}
-	if err := summarizer.SummarizePatterns(ctx, allNodes); err != nil {
-		idx.log("Pattern summarization failed: %v", err)
 	}
 
 	if idx.verbose {

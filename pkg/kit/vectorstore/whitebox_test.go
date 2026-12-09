@@ -83,6 +83,11 @@ func TestIndexNodesReportsProgress(t *testing.T) {
 		{ID: "b", Type: graph.NodeDocument, Name: "b.md", DocComment: "second"},
 		{ID: "c", Type: graph.NodeDocument, Name: "c.md", DocComment: "third"},
 	}
+	for _, n := range nodes {
+		if err := vs.graphDB.AddNode(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := vs.indexNodes(context.Background(), nodes, vs.progress); err != nil {
 		t.Fatalf("indexNodes: %v", err)
 	}

@@ -80,6 +80,9 @@ func (l *Linker) linkTestFiles(ctx context.Context) (int, error) {
 
 	linked := 0
 	for _, tf := range testFiles {
+		if !l.selected(tf) {
+			continue
+		}
 		lang := tf.Language
 		if lang == "" {
 			lang = inferLanguageFromPath(tf.FilePath)
@@ -194,6 +197,9 @@ func (l *Linker) linkTestFunctions(ctx context.Context) (int, error) {
 
 	linked := 0
 	for _, tf := range testFuncs {
+		if !l.selected(tf) {
+			continue
+		}
 		lang := tf.Language
 		if lang == "" {
 			lang = inferLanguageFromPath(tf.FilePath)

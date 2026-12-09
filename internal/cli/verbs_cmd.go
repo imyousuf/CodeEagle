@@ -13,7 +13,7 @@ import (
 )
 
 func newFindCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "find <words>",
 		Short: "Find documents and meetings, one line each, with IDs to brief or show",
 		Long: `Find the documents and meetings a query is about. Hits fold up to what can
@@ -37,6 +37,7 @@ an ID that brief and show accept.`,
 			return nil
 		},
 	}
+	return freshVerb(cmd)
 }
 
 func newBriefCmd() *cobra.Command {
@@ -104,7 +105,7 @@ brief is printed, one JSON object per line.`,
 	cmd.Flags().StringVar(&since, "since", "", "also show what changed after this: a date, RFC 3339 time, 7d/36h/2w, or @rN")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "print the whole brief and its evidence as JSON")
 	cmd.Flags().BoolVar(&all, "all", false, "with --json, print every brief, one per line")
-	return cmd
+	return freshVerb(cmd)
 }
 
 func newShowCmd() *cobra.Command {
@@ -135,7 +136,7 @@ that node. Never a whole file.`,
 		},
 	}
 	cmd.Flags().IntVar(&from, "from", 0, "skip this many lines into a long section")
-	return cmd
+	return freshVerb(cmd)
 }
 
 func loadVerbs() (*verbs, error) {

@@ -14,6 +14,7 @@ import (
 
 // Linker resolves cross-service relationships in the knowledge graph.
 type Linker struct {
+	sources   map[string]bool
 	store     graph.Store
 	llmClient llm.Client
 	log       func(format string, args ...any)

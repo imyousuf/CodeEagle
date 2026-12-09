@@ -1,4 +1,4 @@
-.PHONY: build build-faces install clean test test-fast test-smoke lint lint-tools fmt tidy modules-check jev-record help \
+.PHONY: build build-faces install clean test test-fast test-smoke bench lint lint-tools fmt tidy modules-check jev-record help \
 	build-linux-amd64 build-linux-arm64 \
 	build-darwin-amd64 build-darwin-arm64 \
 	build-all
@@ -169,6 +169,19 @@ test-fast:
 ## test-smoke: Run smoke tests requiring real LLM APIs
 test-smoke:
 	$(GOTEST) ./... -tags=llm_smoke -v -count=1 -timeout=120s
+
+# Go's JSON event stream includes benchmark output, allocation counts, platform
+# metadata and the final pass/fail event. Preserve failures in the output file
+# and propagate go test's exit status (no tee pipeline to hide a failed run).
+BENCH_OUT ?= $(CURDIR)/bench-out
+BENCH_TIME ?= 1x
+BENCH_PATTERN ?= .
+
+## bench: Run offline synthetic benchmarks; write BENCH_OUT/baseline.jsonl
+bench:
+	@mkdir -p "$(BENCH_OUT)"
+	$(GOTEST) -race -count=1 -run '^$$' -bench "$(BENCH_PATTERN)" -benchtime "$(BENCH_TIME)" -benchmem -json ./internal/bench/... > "$(BENCH_OUT)/baseline.jsonl"
+	@echo "Benchmark JSON: $(BENCH_OUT)/baseline.jsonl"
 
 ## lint: Run linter
 lint: lint-tools

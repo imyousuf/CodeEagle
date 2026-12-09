@@ -13,6 +13,7 @@ var (
 	verbose     bool
 	dbPath      string
 	projectName string
+	branchName  string
 )
 
 // rootCmd is the base command.
@@ -34,12 +35,16 @@ Commands:
   metrics    Show code quality metrics`,
 	SilenceUsage:  true,
 	SilenceErrors: true,
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		if err := validateLayerBranch(branchName); err != nil {
+			return err
+		}
 		// Skip auto-update check for update and version commands
 		if cmd.Name() == "update" || cmd.Name() == "version" {
-			return
+			return nil
 		}
 		CheckAndAutoUpdate()
+		return nil
 	},
 }
 
@@ -55,6 +60,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default: .CodeEagle/config.yaml)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "verbose output")
 	rootCmd.PersistentFlags().StringVar(&dbPath, "db-path", "", "path for the graph database")
+	rootCmd.PersistentFlags().StringVar(&branchName, "branch", "", "read a committed branch view without checkout")
 	rootCmd.PersistentFlags().StringVarP(&projectName, "project-name", "p", "", "project name (looks up in ~/.codeeagle.conf registry)")
 
 	// Bind flags to viper
@@ -76,6 +82,8 @@ func init() {
 	rootCmd.AddCommand(newLLMTestCmd())
 	rootCmd.AddCommand(newCompletionCmd())
 	rootCmd.AddCommand(newSyncCmd())
+	rootCmd.AddCommand(newSummarizeCmd())
+	rootCmd.AddCommand(newLinkCmd())
 	rootCmd.AddCommand(newHookCmd())
 	rootCmd.AddCommand(newBackpopPathsCmd())
 	rootCmd.AddCommand(newBackpopCmd())
@@ -90,7 +98,9 @@ func init() {
 	rootCmd.AddCommand(newConfigCmd())
 	rootCmd.AddCommand(newVectorIndexCmd())
 	rootCmd.AddCommand(newRagCmd())
-	rootCmd.AddCommand(newQueueCmd())
+	queueCmd := newQueueCmd()
+	queueCmd.AddCommand(newEnrichmentRunCmd())
+	rootCmd.AddCommand(queueCmd)
 	rootCmd.AddCommand(newMeetingsCmd())
 	rootCmd.AddCommand(newWorkerCmd())
 	rootCmd.AddCommand(newServiceCmd())

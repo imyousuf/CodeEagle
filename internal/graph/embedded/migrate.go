@@ -167,12 +167,10 @@ func (s *BranchStore) migrateBranch(_ context.Context, branch string, repoRoots 
 
 	// Pass 3: Delete old nodes and write new ones.
 	// Process in batches to avoid transaction size limits.
-	origBranch := s.writeBranch
-	s.writeBranch = branch
-	defer func() { s.writeBranch = origBranch }()
+	s = s.View(branch, []string{branch})
 
 	for _, ne := range nodesToMigrate {
-		err := s.db.Update(func(txn *badger.Txn) error {
+		err := s.update(func(txn *badger.Txn) error {
 			// Delete old node and its indexes.
 			if err := deleteNodeInTxn(txn, branch, ne.oldID); err != nil {
 				// Node may have already been deleted if it shared an ID; skip.
@@ -190,7 +188,7 @@ func (s *BranchStore) migrateBranch(_ context.Context, branch string, repoRoots 
 		if err != nil {
 			return fmt.Errorf("marshal node %s: %w", ne.newID, err)
 		}
-		err = s.db.Update(func(txn *badger.Txn) error {
+		err = s.update(func(txn *badger.Txn) error {
 			if err := txn.Set(nodeKey(branch, ne.newID), data); err != nil {
 				return err
 			}
@@ -221,7 +219,7 @@ func (s *BranchStore) migrateBranch(_ context.Context, branch string, repoRoots 
 
 	// Pass 4: Delete old edges and write new ones.
 	for _, ee := range edgesToMigrate {
-		err := s.db.Update(func(txn *badger.Txn) error {
+		err := s.update(func(txn *badger.Txn) error {
 			// Try to delete old edge (may fail if node deletion already cascaded).
 			_ = deleteEdgeInTxn(txn, branch, ee.oldID)
 			return nil
@@ -234,7 +232,7 @@ func (s *BranchStore) migrateBranch(_ context.Context, branch string, repoRoots 
 		if err != nil {
 			return fmt.Errorf("marshal edge %s: %w", ee.newID, err)
 		}
-		err = s.db.Update(func(txn *badger.Txn) error {
+		err = s.update(func(txn *badger.Txn) error {
 			if err := txn.Set(edgeKey(branch, ee.newID), data); err != nil {
 				return err
 			}

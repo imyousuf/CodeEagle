@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/watcher"
 	"github.com/imyousuf/CodeEagle/internal/worker"
 )
@@ -42,9 +44,10 @@ project root, which may hold far more. A change is attributed to the most
 specific project that indexes it, so a project nested inside another's tree is
 synced as itself rather than as its parent.
 
-Each sync runs as a separate ` + "`codeeagle sync`" + ` from that project's root and
-against that project's configuration, so it behaves exactly as if you had run
-it there by hand. One project's failure never stops the others being watched.
+Sync runs in-process with each project's explicit configuration and root.
+The worker owns graph and vector handles and serves CLI and MCP clients over
+a Unix socket. A canonical database lock prevents competing owners. Panics
+in a project job are reported as failures while other projects stay watched.
 
 Only directories in use hold an OS watch. A directory whose contents changed
 within --hot-window is watched; the rest are scanned every --scan-interval
@@ -63,14 +66,6 @@ sync already in flight is allowed to finish rather than being killed halfway.`,
   codeeagle worker --project opal-app --settle 10s`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
-
-			// Located first, before any sync can replace the binary. Inherit
-			// the terminal so a sync's own progress is visible rather than
-			// swallowed.
-			runner, err := worker.NewExecRunner(os.Stdout, os.Stderr)
-			if err != nil {
-				return err
-			}
 
 			projects, skipped := worker.Discover()
 			projects = filterProjects(projects, only)
@@ -95,6 +90,24 @@ sync already in flight is allowed to finish rather than being killed halfway.`,
 					append([]any{time.Now().Format("15:04:05")}, args...)...)
 			}
 
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			runner, closeOwners, err := prepareWorkerOwners(ctx, projects,
+				func(ctx context.Context, cfg *config.Config, _ []string) error {
+					// The incremental sync computes changed files from the view.
+					// Request paths are hints, never replacement repository roots.
+					return RunSync(ctx, cfg, repoPaths(cfg), false, verbose, logf, logf)
+				}, func(ctx context.Context, cfg *config.Config) error {
+					c := newMeetingsSyncCmd()
+					c.SetContext(ctx)
+					c.SetOut(out)
+					c.SetErr(cmd.ErrOrStderr())
+					return c.RunE(c, nil)
+				})
+			if err != nil {
+				return err
+			}
+			defer closeOwners()
 			sup := worker.NewSupervisor(projects, worker.Options{
 				Settle:        settle,
 				MaxConcurrent: concurrency,
@@ -105,9 +118,6 @@ sync already in flight is allowed to finish rather than being killed halfway.`,
 				ScanInterval:  scanEvery,
 				MaxWatches:    maxWatches,
 			})
-
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
 
 			if once {
 				return sup.SyncOnce(ctx)

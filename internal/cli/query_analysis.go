@@ -10,7 +10,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -44,18 +43,18 @@ to include them.
 
 Test functions, init(), and main() are always excluded.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			// Collect candidate node types.
 			types := []graph.NodeType{graph.NodeFunction, graph.NodeMethod}
@@ -231,18 +230,18 @@ Levels:
 				return fmt.Errorf("--level must be 'file' or 'function'")
 			}
 
-			cfg, err := config.Load()
+			cfg, err := commandConfig(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("load config: %w", err)
 			}
 
-			store, _, err := openReadOnlyBranchStore(cfg)
+			store, _, err := commandStore(cmd.Context(), cfg)
 			if err != nil {
 				return err
 			}
 			defer store.Close()
 
-			ctx := context.Background()
+			ctx := cmd.Context()
 
 			if level == "file" {
 				return runFileCoverage(ctx, cmd, store, pkg, language, jsonOut)

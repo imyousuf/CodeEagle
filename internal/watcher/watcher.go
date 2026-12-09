@@ -68,6 +68,8 @@ type Watcher struct {
 	fsw     *fsnotify.Watcher
 	mu      sync.Mutex
 	closed  bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 
 	// addWatch and removeWatch default to the fsnotify watcher's; tests
 	// replace them to make a watch fail.
@@ -108,6 +110,7 @@ func (w *Watcher) Start(ctx context.Context) (<-chan Event, error) {
 	}
 
 	w.mu.Lock()
+	ctx, w.cancel = context.WithCancel(ctx)
 	w.fsw = fsw
 	if w.addWatch == nil {
 		w.addWatch = fsw.Add
@@ -118,15 +121,18 @@ func (w *Watcher) Start(ctx context.Context) (<-chan Event, error) {
 	w.mu.Unlock()
 
 	out := make(chan Event, 100)
+	scanDone := make(chan struct{})
 	if w.cfg.Tiering != nil {
 		w.startTiered()
-		go w.scanLoop(ctx, out)
+		go func() { defer close(scanDone); w.scanLoop(ctx, out) }()
 	} else {
 		for _, root := range w.cfg.Paths {
 			w.addRecursive(root)
 		}
+		close(scanDone)
 	}
-	go w.eventLoop(ctx, fsw, out)
+	w.wg.Add(1)
+	go func() { defer w.wg.Done(); w.eventLoop(ctx, fsw, out); w.cancel(); <-scanDone; close(out) }()
 	return out, nil
 }
 
@@ -168,17 +174,32 @@ func (w *Watcher) addFailed(dir string, err error) {
 // Close shuts down the watcher and releases resources.
 func (w *Watcher) Close() error {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 
 	if w.closed {
+		w.mu.Unlock()
 		return nil
 	}
 	w.closed = true
-
-	if w.fsw != nil {
-		return w.fsw.Close()
+	if w.cancel != nil {
+		w.cancel()
 	}
-	return nil
+
+	var err error
+	if w.fsw != nil {
+		err = w.fsw.Close()
+	}
+	w.mu.Unlock()
+	w.wg.Wait()
+	w.tmu.Lock()
+	if w.cfg.Tiering != nil && w.cfg.Tiering.Budget != nil {
+		for range w.hot {
+			w.cfg.Tiering.Budget.release()
+		}
+		clear(w.hot)
+		clear(w.cold)
+	}
+	w.tmu.Unlock()
+	return err
 }
 
 // addRecursive watches every directory under root that is not excluded.
@@ -211,7 +232,6 @@ func (w *Watcher) addRecursive(root string) {
 const debounceWindow = 100 * time.Millisecond
 
 func (w *Watcher) eventLoop(ctx context.Context, fsw *fsnotify.Watcher, out chan<- Event) {
-	defer close(out)
 
 	// Debounce state: map from path to pending event and timer.
 	type pending struct {
@@ -220,6 +240,19 @@ func (w *Watcher) eventLoop(ctx context.Context, fsw *fsnotify.Watcher, out chan
 	}
 	pendingEvents := make(map[string]*pending)
 	var mu sync.Mutex
+	var callbacks sync.WaitGroup
+	defer func() {
+		w.cancel()
+		mu.Lock()
+		for _, p := range pendingEvents {
+			if p.timer.Stop() {
+				callbacks.Done()
+			}
+		}
+		clear(pendingEvents)
+		mu.Unlock()
+		callbacks.Wait()
+	}()
 
 	emit := func(evt Event) {
 		select {
@@ -231,12 +264,6 @@ func (w *Watcher) eventLoop(ctx context.Context, fsw *fsnotify.Watcher, out chan
 	for {
 		select {
 		case <-ctx.Done():
-			// Drain pending timers.
-			mu.Lock()
-			for _, p := range pendingEvents {
-				p.timer.Stop()
-			}
-			mu.Unlock()
 			return
 
 		case fsEvent, ok := <-fsw.Events:
@@ -284,30 +311,25 @@ func (w *Watcher) eventLoop(ctx context.Context, fsw *fsnotify.Watcher, out chan
 			// Debounce: reset the timer for this path.
 			mu.Lock()
 			if p, exists := pendingEvents[fsEvent.Name]; exists {
-				p.timer.Stop()
-				p.event = evt
-				p.timer = time.AfterFunc(debounceWindow, func() {
-					mu.Lock()
-					e := pendingEvents[fsEvent.Name]
-					delete(pendingEvents, fsEvent.Name)
-					mu.Unlock()
-					if e != nil {
-						emit(e.event)
-					}
-				})
-			} else {
-				p := &pending{event: evt}
-				p.timer = time.AfterFunc(debounceWindow, func() {
-					mu.Lock()
-					e := pendingEvents[fsEvent.Name]
-					delete(pendingEvents, fsEvent.Name)
-					mu.Unlock()
-					if e != nil {
-						emit(e.event)
-					}
-				})
-				pendingEvents[fsEvent.Name] = p
+				if p.timer.Stop() {
+					callbacks.Done()
+				}
 			}
+			p := &pending{event: evt}
+			pendingEvents[fsEvent.Name] = p
+			callbacks.Add(1)
+			p.timer = time.AfterFunc(debounceWindow, func() {
+				defer callbacks.Done()
+				mu.Lock()
+				current := pendingEvents[fsEvent.Name] == p
+				if current {
+					delete(pendingEvents, fsEvent.Name)
+				}
+				mu.Unlock()
+				if current {
+					emit(p.event)
+				}
+			})
 			mu.Unlock()
 
 		case _, ok := <-fsw.Errors:

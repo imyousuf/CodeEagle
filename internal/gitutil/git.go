@@ -11,7 +11,7 @@ import (
 // BranchInfo holds information about the current git branch state.
 type BranchInfo struct {
 	CurrentBranch   string
-	DefaultBranch   string // main or master
+	DefaultBranch   string // logical scope name, not necessarily a local ref
 	IsFeatureBranch bool   // true if current != default
 	Ahead           int    // commits ahead of default
 	Behind          int    // commits behind default
@@ -46,7 +46,7 @@ func GetBranchInfo(repoPath string) (*BranchInfo, error) {
 		return nil, fmt.Errorf("get current branch: %w", err)
 	}
 
-	defaultBranch, err := detectDefaultBranch(repoPath)
+	defaultBranch, defaultRef, err := ResolveDefaultBranch(repoPath)
 	if err != nil {
 		return nil, fmt.Errorf("detect default branch: %w", err)
 	}
@@ -58,7 +58,7 @@ func GetBranchInfo(repoPath string) (*BranchInfo, error) {
 	}
 
 	if info.IsFeatureBranch {
-		ahead, behind, err := getAheadBehind(repoPath, defaultBranch, current)
+		ahead, behind, err := getAheadBehind(repoPath, defaultRef, current)
 		if err == nil {
 			info.Ahead = ahead
 			info.Behind = behind
@@ -82,7 +82,11 @@ func GetBranchDiff(repoPath string) (*BranchDiff, error) {
 	}
 
 	// Get changed files with stats using diff against the merge-base.
-	mergeBase, err := runGit(repoPath, "merge-base", info.DefaultBranch, "HEAD")
+	_, defaultRef, err := ResolveDefaultBranch(repoPath)
+	if err != nil {
+		return diff, err
+	}
+	mergeBase, err := runGit(repoPath, "merge-base", defaultRef, "HEAD")
 	if err != nil {
 		return diff, nil // return what we have without file details
 	}
@@ -152,21 +156,36 @@ func GetCommitsBetween(repoPath, baseBranch string) ([]CommitInfo, error) {
 	return parseCommitLog(output), nil
 }
 
-// detectDefaultBranch checks whether the repository uses "main" or "master" as its default branch.
+// ResolveDefaultBranch separates the graph scope from the ref used to read
+// committed content. A clone may have only a remote-tracking default branch.
+func ResolveDefaultBranch(repoPath string) (name, ref string, err error) {
+	valid := func(ref string) bool {
+		_, err := runGit(repoPath, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		return err == nil
+	}
+	for _, name := range []string{"main", "master"} {
+		ref := "refs/heads/" + name
+		if valid(ref) {
+			return name, ref, nil
+		}
+	}
+	if remote, e := runGit(repoPath, "symbolic-ref", "refs/remotes/origin/HEAD"); e == nil && strings.HasPrefix(remote, "refs/remotes/origin/") {
+		name := strings.TrimPrefix(remote, "refs/remotes/origin/")
+		for _, ref := range []string{"refs/heads/" + name, remote} {
+			if valid(ref) {
+				return name, ref, nil
+			}
+		}
+	}
+	if current, e := runGit(repoPath, "symbolic-ref", "--short", "HEAD"); e == nil && valid("refs/heads/"+current) {
+		return current, "refs/heads/" + current, nil
+	}
+	return "", "", fmt.Errorf("no resolvable default branch in %q (tried local main, master, origin/HEAD and current branch)", repoPath)
+}
+
 func detectDefaultBranch(repoPath string) (string, error) {
-	// Try "main" first.
-	_, err := runGit(repoPath, "rev-parse", "--verify", "refs/heads/main")
-	if err == nil {
-		return "main", nil
-	}
-
-	// Try "master".
-	_, err = runGit(repoPath, "rev-parse", "--verify", "refs/heads/master")
-	if err == nil {
-		return "master", nil
-	}
-
-	return "", fmt.Errorf("no default branch found (tried main and master)")
+	name, _, err := ResolveDefaultBranch(repoPath)
+	return name, err
 }
 
 // getAheadBehind returns how many commits the current branch is ahead/behind relative to base.
@@ -247,7 +266,7 @@ func GetCurrentBranch(repoPath string) (string, error) {
 
 // ListLocalBranches returns all local branch names in the repository.
 func ListLocalBranches(repoPath string) ([]string, error) {
-	output, err := runGit(repoPath, "branch", "--format=%(refname:short)")
+	output, err := runGit(repoPath, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
 	if err != nil {
 		return nil, fmt.Errorf("list local branches: %w", err)
 	}

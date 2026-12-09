@@ -1,0 +1,71 @@
+package indexer
+
+import (
+	"context"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/layers"
+)
+
+// PublishMainAdvance pins repository-local fallback versions before publishing
+// nodes, links and inventory together. Callers serialize preparation/publication
+// against other code jobs and cache maintenance for this database.
+func PublishMainAdvance(ctx context.Context, graph *embedded.BranchStore, changes layers.Manifest, before ...func(context.Context, embedded.MainBatch) error) error {
+	main := graph.PhysicalView(changes.Scope, []string{changes.Scope})
+	if err := main.ResumeMain(ctx); err != nil {
+		return err
+	}
+	manifests := layers.NewStore(main.LayerStorage())
+	paths := make([]string, 0, len(changes.Files))
+	for p := range changes.Files {
+		paths = append(paths, p)
+	}
+	old, err := manifests.MainFiles(ctx, changes.RepositoryID, paths)
+	if err != nil {
+		return err
+	}
+	states, err := manifests.Repositories(ctx)
+	if err != nil {
+		return err
+	}
+	for _, state := range states {
+		if state.RepositoryID != changes.RepositoryID || state.Scope == changes.Scope {
+			continue
+		}
+		if state.ParentScope != "" && state.ParentScope != changes.Scope {
+			continue
+		}
+		if err := manifests.PinRepository(ctx, state.Scope, state.RepositoryID, old); err != nil {
+			return err
+		}
+	}
+	batch, err := main.PrepareMain(ctx, changes)
+	if err != nil {
+		return err
+	}
+	for _, capture := range before {
+		if capture != nil {
+			if err := capture(ctx, batch); err != nil {
+				return err
+			}
+		}
+	}
+	batch.Inventory, err = layers.InventoryMutations(layers.MainState{RepositoryID: changes.RepositoryID, Scope: changes.Scope, HeadCommit: changes.HeadCommit, ConfigHash: changes.ConfigHash, RetryPaths: changes.RetryPaths, PathPrefix: changes.PathPrefix, PreviousPrefix: changes.PreviousPrefix, PrefixChanged: changes.PrefixChanged}, changes.Files)
+	if err != nil {
+		return err
+	}
+	if err := main.PublishMain(ctx, batch); err != nil {
+		return err
+	}
+	for _, state := range states {
+		if state.RepositoryID != changes.RepositoryID || state.Scope == changes.Scope {
+			continue
+		}
+		if state.ParentScope != "" && state.ParentScope != changes.Scope {
+			continue
+		}
+		if err := manifests.FinishAdvance(ctx, state.Scope, state.RepositoryID, changes.HeadCommit, changes.Files); err != nil {
+			return err
+		}
+	}
+	return nil
+}
