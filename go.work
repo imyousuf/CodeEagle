@@ -10,4 +10,5 @@ use (
 	./pkg/jev
 	./pkg/kit
 	./pkg/llm
+	./tools/agenteval
 )

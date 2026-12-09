@@ -32,6 +32,28 @@ PACKAGES=./... ./pkg/jev/... ./pkg/kit/... ./pkg/llm/...
 # as a consumer does: outside the workspace and without cgo.
 MODULES=pkg/jev pkg/kit pkg/llm
 
+# The eval executable is isolated from application dependencies and x/tools
+# stays in its own module.
+EVAL_SET ?= eval/questions/ce-smoke.jsonl
+EVAL_CE_SET = $(filter ce eval/questions/ce-smoke.jsonl eval/questions/ce.jsonl,$(EVAL_SET))
+# Machine-specific locations (the pinned checkout, external question sets) go in
+# the untracked eval/local.mk, e.g. `EVAL_REPO = /path/to/ce-pin`.
+-include eval/local.mk
+EVAL_REPO ?= $(error set EVAL_REPO (or put it in eval/local.mk) to the checkout the questions are about)
+EVAL_HEAD ?= $(if $(EVAL_CE_SET),1e11f2f,$(error set EVAL_HEAD to the commit EVAL_REPO must be at))
+EVAL_OUT ?= $(CURDIR)/eval/runs/$(shell date -u +%Y%m%dT%H%M%SZ)
+EVAL_BINARY ?= $(CURDIR)/bin/codeeagle
+EVAL_SOURCE ?= $(if $(EVAL_CE_SET),$(CURDIR),)
+EVAL_BINARY_SOURCE ?=
+EVAL_HOME ?=
+MIN_P ?= 0.95
+MIN_R ?= 0.95
+
+.PHONY: eval-retrieval
+eval-retrieval:
+	cd tools/agenteval && GOWORK=off CGO_ENABLED=0 $(GOCMD) build -o .cache/agenteval .
+	tools/agenteval/.cache/agenteval retrieval --set "$(if $(filter ce,$(EVAL_SET)),$(CURDIR)/eval/questions/ce-smoke.jsonl,$(abspath $(EVAL_SET)))" --repo "$(EVAL_REPO)" --head "$(EVAL_HEAD)" --out "$(EVAL_OUT)" --binary "$(EVAL_BINARY)" $(if $(EVAL_SOURCE),--source "$(EVAL_SOURCE)",) $(if $(EVAL_BINARY_SOURCE),--binary-source "$(EVAL_BINARY_SOURCE)",) $(if $(EVAL_DB),--reuse-index --home "$(abspath $(EVAL_DB))",$(if $(EVAL_HOME),--home "$(abspath $(EVAL_HOME))",)) $(if $(EVAL_GATE),--gate "$(EVAL_GATE)" --min-p "$(MIN_P)" --min-r "$(MIN_R)",)
+
 # --- Linter ---
 # golangci-lint type-checks against the standard library's export data, so the
 # linter binary must be built with a Go toolchain at least as new as the one
@@ -206,6 +228,7 @@ fmt:
 # is therefore built, vetted and tested with GOWORK=off and CGO_ENABLED=0, its
 # imports and modules are checked, and so is the application against its pins.
 modules-check:
+	cd tools/agenteval && GOWORK=off CGO_ENABLED=0 $(GOCMD) build -o .cache/agenteval . && GOWORK=off CGO_ENABLED=0 $(GOCMD) vet ./... && GOWORK=off CGO_ENABLED=0 $(GOTEST) ./... && GOWORK=off $(GOMOD) tidy -diff
 	@set -e; for m in $(MODULES); do \
 		echo "== $$m"; \
 		( cd $$m && GOWORK=off CGO_ENABLED=0 $(GOBUILD) ./... \
