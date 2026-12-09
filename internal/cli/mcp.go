@@ -54,50 +54,11 @@ This command is typically invoked automatically by the Claude CLI via
 			if tools != "" {
 				cfg.MCP.Tools = tools
 			}
-			if t := cfg.MCP.Tools; t != "" && t != "all" && t != "verbs" {
-				return fmt.Errorf("mcp tools %q: want all or verbs", t)
+			registry, instructions, closeRegistry, err := newMCPRegistry(cfg)
+			if err != nil {
+				return err
 			}
-
-			registry := agents.NewRegistry()
-			for _, tool := range codeverbs.Tools(func(ctx context.Context, op string, payload json.RawMessage) (json.RawMessage, error) {
-				return dispatchCodeVerb(ctx, cfg, op, payload)
-			}) {
-				registry.Register(tool)
-			}
-			// No tool holds the graph open between calls: a read-only handle
-			// keeps every writer out while it is open, so one kept for the
-			// session would stop the worker syncing until the session ended.
-			v := newVerbs(cfg)
-			defer v.Close()
-			symbolStore := symbolReader(cfg)
-			defer symbolStore.Close()
-			var repoPaths []string
-			for _, repo := range cfg.Repositories {
-				if repo.Path != "" {
-					repoPaths = append(repoPaths, repo.Path)
-				}
-			}
-			for _, tool := range mcp.NewSymbolTools(func(ctx context.Context, r search.SymbolRequest) (*search.SymbolResult, error) {
-				return search.Symbols(ctx, symbolStore, r)
-			}, repoPaths...) {
-				registry.Register(tool)
-			}
-			for _, tool := range verbTools(v) {
-				registry.Register(tool)
-			}
-			if cfg.MCP.Tools != "verbs" {
-				store := daemonReadStore(cfg)
-				defer store.Close()
-				ctxBuilder := agents.NewContextBuilder(store, repoPaths...)
-				for _, tool := range agents.NewPlannerTools(ctxBuilder) {
-					registry.Register(tool)
-				}
-				// Meeting tools appear only when meetings are indexed: a tool whose
-				// only possible answer is "nothing is indexed" wastes an agent's turns.
-				for _, tool := range agents.NewMeetingTools(context.Background(), store) {
-					registry.Register(tool)
-				}
-			}
+			defer closeRegistry()
 
 			// Set up tool call logging: to log file if --log is set, else to stderr if -v.
 			if logFile != "" {
@@ -117,7 +78,7 @@ This command is typically invoked automatically by the Claude CLI via
 			}
 
 			server := mcp.NewServer(registry)
-			server.SetInstructions(verbInstructions)
+			server.SetInstructions(instructions)
 
 			// Handle signals for graceful shutdown.
 			ctx, cancel := context.WithCancel(context.Background())
@@ -141,7 +102,72 @@ This command is typically invoked automatically by the Claude CLI via
 	}
 
 	cmd.Flags().StringVar(&logFile, "log", "", "path to write tool call logs (used by Claude CLI verbose mode)")
-	cmd.Flags().StringVar(&tools, "tools", "", "tools to expose: all, or verbs for only find, brief and show (default: mcp.tools)")
+	cmd.Flags().StringVar(&tools, "tools", "", "tools to expose: code (default), verbs (documents), or all (legacy tools)")
 
 	return cmd
+}
+
+// newMCPRegistry keeps mode selection shared with the protocol integration tests.
+func newMCPRegistry(cfg *config.Config) (*agents.Registry, string, func(), error) {
+	mode := cfg.MCP.Tools
+	if mode == "" {
+		mode = "code"
+	}
+	if mode != "code" && mode != "verbs" && mode != "all" {
+		return nil, "", nil, fmt.Errorf("mcp tools %q: want code, verbs or all", mode)
+	}
+	registry := agents.NewRegistry()
+	var closers []func()
+	closeRegistry := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
+	instructions := mcp.CodeInstructions
+	var repoPaths []string
+	for _, repo := range cfg.Repositories {
+		if repo.Path != "" {
+			repoPaths = append(repoPaths, repo.Path)
+		}
+	}
+	if mode != "verbs" {
+		for _, tool := range codeverbs.Tools(func(ctx context.Context, op string, payload json.RawMessage) (json.RawMessage, error) {
+			return dispatchCodeVerb(ctx, cfg, op, payload)
+		}) {
+			registry.Register(mcp.DescribeCodeTool(tool))
+		}
+		symbolStore := symbolReader(cfg)
+		closers = append(closers, func() { _ = symbolStore.Close() })
+		for _, tool := range mcp.NewSymbolTools(func(ctx context.Context, r search.SymbolRequest) (*search.SymbolResult, error) {
+			return search.Symbols(ctx, symbolStore, r)
+		}, repoPaths...) {
+			if mode == "all" || tool.Name() != "find_symbol" {
+				registry.Register(mcp.DescribeCodeTool(tool))
+			}
+		}
+	}
+	if mode != "code" {
+		v := newVerbs(cfg)
+		closers = append(closers, v.Close)
+		for _, tool := range verbTools(v) {
+			registry.Register(tool)
+		}
+		if mode == "verbs" {
+			instructions = verbInstructions
+		} else {
+			instructions += "\n\n" + verbInstructions
+		}
+	}
+	if mode == "all" {
+		store := daemonReadStore(cfg)
+		closers = append(closers, func() { _ = store.Close() })
+		ctxBuilder := agents.NewContextBuilder(store, repoPaths...)
+		for _, tool := range agents.NewPlannerTools(ctxBuilder) {
+			registry.Register(tool)
+		}
+		for _, tool := range agents.NewMeetingTools(context.Background(), store) {
+			registry.Register(tool)
+		}
+	}
+	return registry, instructions, closeRegistry, nil
 }

@@ -137,8 +137,8 @@ func (c *Config) RelationsEnabled() bool {
 
 // MCPConfig holds MCP server settings.
 type MCPConfig struct {
-	// Tools chooses what the server exposes: "all" (the default) or "verbs",
-	// only find, brief and show. Every tool definition is sent with every
+	// Tools chooses "code" (the default), "verbs" (find, brief, show), or
+	// "all" (the full legacy surface). Every tool definition is sent with every
 	// request, so fewer tools cost an agent less on each turn.
 	Tools string `mapstructure:"tools" yaml:"tools,omitempty"`
 }
@@ -741,6 +741,7 @@ func (c *Config) Validate() error {
 
 // setDefaults sets default configuration values.
 func setDefaults(v *viper.Viper) {
+	v.SetDefault("mcp.tools", "code")
 	v.SetDefault("project.name", "")
 
 	v.SetDefault("watch.exclude", []string{

@@ -105,6 +105,7 @@ func init() {
 	rootCmd.AddCommand(newBriefCmd())
 	rootCmd.AddCommand(newShowCmd())
 	rootCmd.AddCommand(newMCPCmd())
+	rootCmd.AddCommand(newGuideCmd())
 	rootCmd.AddCommand(newVersionCmd())
 	rootCmd.AddCommand(newUpdateCmd())
 	rootCmd.AddCommand(newVectorIndexCmd())
