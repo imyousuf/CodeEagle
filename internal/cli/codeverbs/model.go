@@ -82,13 +82,35 @@ func nodeFiles(nodes []*graph.Node) []string {
 }
 
 type viewKey struct{}
+
+// View is the caller's repository view. Vectors is optional: the daemon
+// attaches its already-open index here, in process, with no protocol field.
+// A nil Vectors means the verb searches by keywords only.
 type View struct {
-	Roots  []string
-	Branch string
+	Roots   []string
+	Branch  string
+	Vectors search.VectorSearcher
 }
 
 func WithView(ctx context.Context, roots []string, branch string) context.Context {
-	return context.WithValue(ctx, viewKey{}, View{roots, branch})
+	view, _ := ctx.Value(viewKey{}).(View)
+	view.Roots = roots
+	view.Branch = branch
+	return context.WithValue(ctx, viewKey{}, view)
+}
+
+// WithVectors attaches an optional vector index to the view already on ctx.
+// Nil clears it. The daemon protocol is unchanged.
+func WithVectors(ctx context.Context, vs search.VectorSearcher) context.Context {
+	view, _ := ctx.Value(viewKey{}).(View)
+	view.Vectors = vs
+	return context.WithValue(ctx, viewKey{}, view)
+}
+
+// Vectors is the index on the view context, or nil when this call has none.
+func Vectors(ctx context.Context) search.VectorSearcher {
+	view, _ := ctx.Value(viewKey{}).(View)
+	return view.Vectors
 }
 func decode(b json.RawMessage) (Request, error) {
 	var r Request

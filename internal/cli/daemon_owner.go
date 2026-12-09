@@ -306,7 +306,13 @@ func (o *daemonOwner) handlePreparedOperation(ctx context.Context, r daemon.Requ
 		return result, errors.New("generation waits require the p2-snapshot protocol handler")
 	default:
 		if verb, ok := codeverbs.Lookup(r.Operation); ok {
-			result.Payload, err = verb.Handle(codeverbs.WithView(ctx, repoPaths(cfg), r.Branch), store, r.Payload)
+			vctx := codeverbs.WithView(ctx, repoPaths(cfg), r.Branch)
+			vs, done := verbVectors(ctx, cfg, store, branch, r.Operation)
+			defer done()
+			if vs != nil {
+				vctx = codeverbs.WithVectors(vctx, vs)
+			}
+			result.Payload, err = verb.Handle(vctx, store, r.Payload)
 			return result, err
 		}
 		return result, fmt.Errorf("unknown daemon operation %q", r.Operation)
@@ -386,8 +392,14 @@ func dispatchCodeVerb(ctx context.Context, cfg *config.Config, op string, payloa
 		}
 		var out json.RawMessage
 		err = view.Snapshot(ctx, func(snapshot context.Context) error {
+			handleCtx := codeverbs.WithView(snapshot, repoPaths(cfg), selection)
+			vs, done := verbVectors(snapshot, cfg, view, selection, op)
+			defer done()
+			if vs != nil {
+				handleCtx = codeverbs.WithVectors(handleCtx, vs)
+			}
 			var e error
-			out, e = verb.Handle(codeverbs.WithView(snapshot, repoPaths(cfg), selection), view, payload)
+			out, e = verb.Handle(handleCtx, view, payload)
 			if e != nil {
 				return e
 			}

@@ -74,6 +74,22 @@ func KeywordSearch(ctx context.Context, store graph.Store, query string) *Keywor
 	return dedupeKeywords(ctx, store, kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable))
 }
 
+type whereKey struct{}
+
+// WithWhere marks a context as a where question. Hybrid then ranks prose and
+// call sites as well as names. Rag does not set it.
+func WithWhere(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, whereKey{}, true)
+}
+
+func whereQuery(ctx context.Context) bool {
+	on, _ := ctx.Value(whereKey{}).(bool)
+	return on
+}
+
 // Hybrid ranks graph nodes for a query as `rag` does: by vector similarity,
 // keyword matches among embeddable nodes and graph centrality, with code
 // entities boosted. Options a caller sets are kept.
@@ -98,11 +114,19 @@ func Hybrid(ctx context.Context, store graph.Store, vs VectorSearcher, query str
 				}
 			}
 			result, err = hybridPackages(ctx, store, vs, query, opts)
-			return err
+			if err != nil {
+				return err
+			}
+			result = refineHybrid(ctx, store, query, result, opts)
+			return nil
 		})
 		return result, err
 	}
-	return hybridPackages(ctx, store, vs, query, opts)
+	result, err := hybridPackages(ctx, store, vs, query, opts)
+	if err != nil {
+		return result, err
+	}
+	return refineHybrid(ctx, store, query, result, opts), nil
 }
 
 type maskedVectors struct {

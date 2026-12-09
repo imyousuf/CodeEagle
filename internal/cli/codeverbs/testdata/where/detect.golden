@@ -1,0 +1,1 @@
+internal/gitutil/branch.go:40 Function DetectDefaultBranch, DetectDefaultBranch reports the repository's default branch.

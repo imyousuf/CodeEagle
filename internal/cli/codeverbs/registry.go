@@ -1,6 +1,11 @@
 // Package codeverbs owns code-reading verbs and their transport-neutral registry.
 // Add a verb in its own file with Register; CLI, daemon and MCP enumerate this
 // registry without adding another switch or importing the parent cli package.
+//
+// Handlers read the caller's roots and branch from the view context. That same
+// context may carry an optional vector searcher (WithVectors / Vectors). Where
+// fuses it with keyword ranking. A nil searcher is keyword search, not an
+// error, and the daemon protocol gains no field for it.
 package codeverbs
 
 import (

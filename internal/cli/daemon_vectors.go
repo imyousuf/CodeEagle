@@ -9,6 +9,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/embedding"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/embedding/ollama"
 	"github.com/imyousuf/CodeEagle/pkg/kit/embedding/vertex"
@@ -86,6 +87,48 @@ func syncStore(ctx context.Context, cfg *config.Config, paths []string) (*embedd
 		s.OnClose(lock.Close)
 	}
 	return s, b, nil
+}
+
+// verbVectors is the optional index for a code verb. Inside the daemon it is
+// the handle opened at worker start, so query embeddings stay in the shared
+// LRU. A one-shot where, with no daemon and an index on disk, opens that
+// index read-only through the same caching providers. Nil means keywords
+// only: no handle, an empty index, or an embedder that is not configured.
+func verbVectors(ctx context.Context, cfg *config.Config, store *embedded.BranchStore, branch, op string) (search.VectorSearcher, func()) {
+	if o, ok := ctx.Value(daemonOwnerKey{}).(*daemonOwner); ok && o != nil {
+		if o.vectors == nil || !o.vectors.Available() {
+			return nil, func() {}
+		}
+		vectorstore.Warm(o.vectors)
+		if store == nil {
+			return o.vectors, func() {}
+		}
+		return ownerVectorView{VectorSearcher: o.vectors, graph: store}, func() {}
+	}
+	if op != "where" || cfg == nil || store == nil || !vectorIndexPresent(cfg) {
+		return nil, func() {}
+	}
+	if branch == "" {
+		branch = store.WriteBranch()
+	}
+	vs, err := openReadOnlyVectorStore(cfg, store, branch, nil)
+	if err != nil || vs == nil {
+		return nil, func() {}
+	}
+	loaded, err := vs.Load()
+	if err != nil || !loaded || !vs.Available() {
+		vs.Close()
+		return nil, func() {}
+	}
+	return vs, func() { vs.Close() }
+}
+
+func vectorIndexPresent(cfg *config.Config) bool {
+	if cfg == nil || cfg.ConfigDir == "" {
+		return false
+	}
+	info, err := os.Stat(vectorIndexPath(cfg))
+	return err == nil && !info.IsDir()
 }
 
 func commandVectors(ctx context.Context, cfg *config.Config, s *embedded.BranchStore, branch string, write bool, log func(string, ...any)) (*vectorstore.VectorStore, func(), error) {

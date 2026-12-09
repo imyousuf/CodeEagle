@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/imyousuf/CodeEagle/internal/cli/codeverbs"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/docs"
@@ -21,6 +22,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/testutil/synthrepo"
+	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -277,4 +279,90 @@ func TestSymbolSocketFreshWorktree(t *testing.T) {
 	if after.Builds-before.Builds < 2 {
 		t.Fatalf("new artifact reused old resolution: before=%+v after=%+v", before, after)
 	}
+}
+
+// whereMarkEmbedder puts the query "secret hatch" next to a node whose name
+// shares none of those words, so only the vector list can surface it.
+type whereMarkEmbedder struct{}
+
+func (whereMarkEmbedder) Dimensions() int   { return 4 }
+func (whereMarkEmbedder) Name() string      { return "where-mark" }
+func (whereMarkEmbedder) ModelName() string { return "mark" }
+func (whereMarkEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		out[i] = whereMarkVector(text, false)
+	}
+	return out, nil
+}
+func (whereMarkEmbedder) EmbedQuery(_ context.Context, text string) ([]float32, error) {
+	return whereMarkVector(text, true), nil
+}
+func whereMarkVector(text string, query bool) []float32 {
+	if query && strings.Contains(text, "secret hatch") {
+		return []float32{1, 0, 0, 0}
+	}
+	if strings.Contains(text, "HiddenDoor") {
+		return []float32{1, 0, 0, 0}
+	}
+	return []float32{0, 1, 0, 0}
+}
+
+func TestWhereOwnerPassesVectorHandle(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	cfg := &config.Config{ConfigDir: root, Graph: config.GraphConfig{DBPath: filepath.Join(root, "db")}}
+	owner, err := openDaemonOwner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	for _, n := range []*graph.Node{
+		{ID: "secret", Type: graph.NodeFunction, Name: "SecretHatch", FilePath: "internal/cli/secret.go", Line: 4, DocComment: "opens the secret hatch"},
+		{ID: "hidden", Type: graph.NodeFunction, Name: "HiddenDoor", FilePath: "internal/cli/hidden.go", Line: 9, DocComment: "HiddenDoor marker"},
+	} {
+		if err := owner.graph.AddNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask, err := json.Marshal(codeverbs.WhereRequest{Question: "where is the secret hatch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ownerWhere(t, ctx, owner, ask)
+	if strings.Contains(text, "HiddenDoor") {
+		t.Fatalf("no index should stay on keywords:\n%s", text)
+	}
+	if !strings.Contains(text, "SecretHatch") {
+		t.Fatalf("keyword hit missing before vectors:\n%s", text)
+	}
+	vs, err := vectorstore.New(owner.graph, whereMarkEmbedder{}, owner.graph.WriteBranch(), filepath.Join(root, "vec.idx"), filepath.Join(root, "vec.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.vectors = vs
+	if err := vs.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	text = ownerWhere(t, ctx, owner, ask)
+	if !strings.Contains(text, "HiddenDoor") || !strings.Contains(text, "SecretHatch") {
+		t.Fatalf("owner where did not fuse the vector handle:\n%s", text)
+	}
+}
+
+func ownerWhere(t *testing.T, ctx context.Context, owner *daemonOwner, payload []byte) string {
+	t.Helper()
+	reply, err := owner.handle(ctx, daemon.Request{Operation: "where", Payload: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result codeverbs.WhereResult
+	if err := json.Unmarshal(reply.Payload, &result); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, h := range result.Hits {
+		fmt.Fprintf(&b, "%s %s\n", h.FilePath, h.Name)
+	}
+	return b.String()
 }
