@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.02,"usage":{"input_tokens":200,"cache_creation_input_tokens":20,"cache_read_input_tokens":0,"output_tokens":50},"result":"{\"items\":[{\"score\":1,\"reason\":\"Identifies the handler.\"},{\"score\":0.5,\"reason\":\"Omits one branch.\"},{\"score\":0,\"reason\":\"Does not explain the fallback.\"}]}"}

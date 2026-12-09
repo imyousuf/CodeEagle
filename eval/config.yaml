@@ -1,0 +1,9 @@
+# Exact agent model and runtime pins (Sonnet for full runs; use claude-haiku-5-5 for dev runs). The judge uses opus.
+model: claude-sonnet-5-5
+cc_version: 2.1.336
+effort: medium
+concurrency: 3
+rate_limit_retries: 3
+max_usd_per_run: 5
+max_usd_total: 150
+seed: 20261208

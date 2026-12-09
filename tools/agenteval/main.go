@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/imyousuf/CodeEagle/tools/agenteval/gold"
 	"github.com/imyousuf/CodeEagle/tools/agenteval/oracle"
+	"github.com/imyousuf/CodeEagle/tools/agenteval/report"
 	"github.com/imyousuf/CodeEagle/tools/agenteval/retrieval"
 	"github.com/imyousuf/CodeEagle/tools/agenteval/schema"
 )
@@ -43,6 +45,9 @@ func run(args []string) error {
 	}
 	command := args[0]
 	args = args[1:]
+	if command == "agent" || command == "grade" || (command == "report" && hasFlag(args, "--agent")) {
+		return report.CLI(context.Background(), command, args, os.Stdout)
+	}
 	if command == "gold" {
 		if len(args) == 0 || args[0] != "check" {
 			return errors.New("usage: agenteval gold check --set PATH --repo PATH")
@@ -191,6 +196,14 @@ func run(args []string) error {
 	default:
 		return fmt.Errorf("unknown subcommand %q", command)
 	}
+}
+func hasFlag(args []string, flag string) bool {
+	for _, arg := range args {
+		if arg == flag {
+			return true
+		}
+	}
+	return false
 }
 func identity(o retrieval.Options) (Manifest, error) {
 	cmd := exec.Command("git", "rev-parse", "HEAD")

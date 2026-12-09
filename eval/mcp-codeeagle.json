@@ -1,0 +1,1 @@
+{"mcpServers":{"codeeagle":{"command":"${CODEEAGLE_WRAPPER}","args":["mcp","serve"]}}}
