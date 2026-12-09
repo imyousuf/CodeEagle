@@ -813,6 +813,10 @@ func (s *BranchStore) DeleteByBranch(branch string) error {
 		string(fileIndexKey(prefixRef, branch)),
 		string(fileIndexKey(prefixSym, branch)),
 		string(fileIndexKey(prefixOwner, branch)),
+		string(sharedKey("sn", branch)),
+		string(sharedKey("sf", branch)),
+		string(sharedKey("se", branch)),
+		string(sharedKey("ef", branch)),
 	}
 	for _, prefix := range prefixes {
 		if err := s.View(branch, []string{branch}).deleteKeysByPrefix([]byte(prefix)); err != nil {

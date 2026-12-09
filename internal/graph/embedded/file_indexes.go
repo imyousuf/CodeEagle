@@ -204,7 +204,12 @@ func (s *BranchStore) DefinedSymbols(ctx context.Context, path string) ([]FileIn
 
 func ownedEdgeIDs(txn *badger.Txn, scope, path string) ([]string, error) {
 	prefix := fileIndexKey(prefixOwner, scope, path)
-	it := txn.NewIterator(badger.DefaultIteratorOptions)
+	// Owner rows carry the edge ID in the key. Fetching values needlessly
+	// schedules Badger prefetch work for every file in a main publication.
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
 	defer it.Close()
 	var ids []string
 	for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {

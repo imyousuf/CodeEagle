@@ -303,7 +303,15 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 		}
 		timer.Start("enrichment")
 		if (idx.HasChanges() || full) && primarySync {
-			if err := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn); err != nil {
+			var process []bool
+			if layeredSync {
+				// A missing provider must not turn a git code sync into a
+				// synchronous queue drain. The daemon/background lane (or an
+				// explicit queue run) owns this work. Preserve the legacy
+				// non-git extraction path and its output.
+				process = []bool{false}
+			}
+			if err := runQueueEnrichment(cmdCtx, cfg, store, docsProvider, docsCache, logFn, warnFn, process...); err != nil {
 				warnFn("Warning: queue enrichment: %v", err)
 			}
 		}

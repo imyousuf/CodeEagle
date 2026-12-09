@@ -57,7 +57,7 @@ func commit(ctx context.Context, root, ref string) (string, error) {
 	c.Dir = root
 	out, err := c.Output()
 	if err != nil {
-		return "", fmt.Errorf("resolve layer commit: %w", err)
+		return "", fmt.Errorf("resolve layer commit %q: %w", ref, err)
 	}
 	return strings.TrimSpace(string(out)), nil
 }

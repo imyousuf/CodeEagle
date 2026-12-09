@@ -56,6 +56,14 @@ func prepareWorkerOwners(ctx context.Context, projects []worker.Project,
 		}
 	}
 	runner := &worker.InProcessRunner{
+		QueueChange: func(ctx context.Context, p worker.Project, root, path string) error {
+			o := owners[p.ConfigDir]
+			if o == nil {
+				return fmt.Errorf("project owner not found")
+			}
+			_, err := o.scheduler.Submit(ctx, root, daemon.Request{Operation: "index", ViewRoot: root, Paths: []string{path}})
+			return err
+		},
 		Index: func(ctx context.Context, p worker.Project) error {
 			o := owners[p.ConfigDir]
 			if o == nil {

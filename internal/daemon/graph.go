@@ -133,7 +133,7 @@ func (g *GraphClient) SymbolSearch(ctx context.Context, r kitsearch.SymbolReques
 	if err != nil {
 		return nil, err
 	}
-	response, err := g.Client.Call(ctx, Request{Operation: r.Method, ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload, Branch: g.Branch})
+	response, err := g.Client.Call(ctx, Request{Operation: r.Method, ViewRoot: g.ViewRoot, RepositoryID: g.RepositoryID, Payload: payload, Branch: g.Branch, Fresh: Fresh(ctx)})
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 
 	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
@@ -16,6 +17,8 @@ type Index struct {
 	meta          Metadata
 	files         map[string]File
 	nodes         map[string]*graph.Node
+	sources       map[string][]string
+	fileNodes     map[string][]*graph.Node
 	edges         map[string][]*graph.Edge
 	symbols, refs map[string][]parsecache.Binding
 	types         map[graph.NodeType][]string
@@ -24,6 +27,8 @@ type Index struct {
 
 func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Index, error) {
 	i := &Index{meta: m.Metadata, files: map[string]File{}, nodes: map[string]*graph.Node{}, edges: map[string][]*graph.Edge{}, symbols: map[string][]parsecache.Binding{}, refs: map[string][]parsecache.Binding{}, types: map[graph.NodeType][]string{}, tokens: map[string][]string{}}
+	i.sources = map[string][]string{}
+	i.fileNodes = map[string][]*graph.Node{}
 	paths := make([]string, 0, len(m.Files))
 	for p := range m.Files {
 		paths = append(paths, p)
@@ -46,8 +51,15 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 			if n == nil {
 				return nil, fmt.Errorf("nil cached node: %s", p)
 			}
-			if _, exists := i.nodes[n.ID]; exists {
-				return nil, fmt.Errorf("duplicate cached node ID %q", n.ID)
+			i.fileNodes[p] = append(i.fileNodes[p], n)
+			i.sources[n.ID] = append(i.sources[n.ID], p)
+			if old, exists := i.nodes[n.ID]; exists {
+				if old.Type != n.Type || old.Name != n.Name || old.QualifiedName != n.QualifiedName || (!SharedType(n.Type) && old.FilePath != n.FilePath) {
+					return nil, fmt.Errorf("conflicting cached node ID %q in %s", n.ID, p)
+				}
+				// Sorted source paths choose the canonical value independently
+				// of map iteration. Every contributor remains available below.
+				continue
 			}
 			i.nodes[n.ID] = n
 			i.types[n.Type] = append(i.types[n.Type], n.ID)
@@ -70,10 +82,42 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 			}
 		}
 	}
-	for _, ids := range i.tokens {
+	for token, ids := range i.tokens {
 		sort.Strings(ids)
+		i.tokens[token] = slices.Compact(ids)
 	}
 	return i, nil
+}
+
+// SharedType identifies structural entities a parser may emit for several
+// source files. A package/service with its own source path remains file-owned.
+func SharedType(t graph.NodeType) bool {
+	switch t {
+	case graph.NodeDirectory, graph.NodePackage, graph.NodeYear, graph.NodeMonth, graph.NodeDate, graph.NodeTopic, graph.NodeService:
+		return true
+	}
+	return false
+}
+
+func (i *Index) Shared(id string) bool {
+	n := i.nodes[id]
+	sources := i.sources[id]
+	return n != nil && len(sources) > 0 && (len(sources) > 1 || (SharedType(n.Type) && n.FilePath != sources[0]))
+}
+
+func (i *Index) Sources(id string) []string { return slices.Clone(i.sources[id]) }
+
+// FileNodes includes structural contributors whose own FilePath is a
+// directory or empty. They must not disappear when publishing main's files.
+func (i *Index) FileNodes(path string) []*graph.Node {
+	var out []*graph.Node
+	for _, n := range i.fileNodes[path] {
+		copy := *n
+		copy.Properties = maps.Clone(n.Properties)
+		copy.Metrics = maps.Clone(n.Metrics)
+		out = append(out, &copy)
+	}
+	return out
 }
 func (i *Index) Metadata() Metadata { return i.meta }
 

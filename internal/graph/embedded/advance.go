@@ -21,6 +21,10 @@ type MainBatch struct {
 	Files     []FileReplacement
 	Linked    map[string][]*graph.Edge
 	Inventory []layers.Mutation
+	// Shared contains structural contributions for each replaced source path.
+	// Empty slices remove that path's old contributions.
+	Shared      map[string][]*graph.Node
+	SharedEdges map[string][]*graph.Edge
 	// ChunkOperations is a test/operational cap; zero uses Badger's size limit.
 	ChunkOperations int
 }
@@ -78,7 +82,17 @@ func (s *BranchStore) PublishMain(ctx context.Context, b MainBatch) error {
 			}
 		}
 	}
+	shared, err := s.sharedMutations(ctx, txn, b.Shared)
+	if err != nil {
+		return err
+	}
 	ms := append(deletes, sets...)
+	ms = append(ms, shared...)
+	sharedEdges, err := s.sharedEdgeMutations(ctx, txn, b.SharedEdges)
+	if err != nil {
+		return err
+	}
+	ms = append(ms, sharedEdges...)
 	linked, err := s.linkMutations(ctx, txn, b.Linked)
 	if err != nil {
 		return err

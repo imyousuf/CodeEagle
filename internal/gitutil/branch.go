@@ -16,11 +16,11 @@ func DetectDefaultBranch(repoPaths []string) string {
 	if len(repoPaths) == 0 {
 		return "main"
 	}
-	info, err := GetBranchInfo(repoPaths[0])
+	name, _, err := ResolveDefaultBranch(repoPaths[0])
 	if err != nil {
 		return "main"
 	}
-	return info.DefaultBranch
+	return name
 }
 
 // BuildReadBranches returns the branch read order: current first, then

@@ -24,6 +24,11 @@ type Options struct {
 	// DiffSizes cycles through changed-path counts for generated branches.
 	// A rename counts as TWO paths (git diff --no-renames --name-only).
 	DiffSizes []int
+	// DefaultBranch covers clones and repositories without local main/master.
+	DefaultBranch string
+	// NonCodeFiles adds documents sharing a directory hierarchy, in addition
+	// to Files source/manifest paths.
+	NonCodeFiles int
 }
 
 // TargetScale is an opt-in, disk-intensive benchmark shape. It creates 249
@@ -63,6 +68,7 @@ func MixedChanges(size int) Changes {
 // for a single fixture-owning test goroutine.
 type Repo struct {
 	Root, Dir, MainCommit string
+	DefaultBranch         string
 	Branches, Worktrees   []string
 	Sources               []string // main's tracked source paths, relative to Dir
 	seed                  int64
@@ -70,6 +76,12 @@ type Repo struct {
 }
 
 func normalize(o Options) (Options, error) {
+	if o.DefaultBranch == "" {
+		o.DefaultBranch = "main"
+	}
+	if o.NonCodeFiles < 0 {
+		return o, fmt.Errorf("negative non-code file count")
+	}
 	if o.Files == 0 {
 		o.Files = 60
 	}
@@ -128,11 +140,11 @@ func Generate(ctx context.Context, root string, options Options) (*Repo, error) 
 	if len(entries) != 0 {
 		return nil, fmt.Errorf("fixture root must be empty: %s", root)
 	}
-	r := &Repo{Root: root, Dir: filepath.Join(root, "main"), seed: o.Seed}
+	r := &Repo{Root: root, Dir: filepath.Join(root, "main"), DefaultBranch: o.DefaultBranch, seed: o.Seed}
 	if err := os.Mkdir(r.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	if _, err := r.git(ctx, r.Dir, "init", "-q", "--template=", "-b", "main"); err != nil {
+	if _, err := r.git(ctx, r.Dir, "init", "-q", "--template=", "-b", r.DefaultBranch); err != nil {
 		return nil, err
 	}
 	for path, content := range map[string]string{
@@ -169,6 +181,11 @@ func Generate(ctx context.Context, root string, options Options) (*Repo, error) 
 		}
 		r.Sources = append(r.Sources, path)
 	}
+	for i := 0; i < o.NonCodeFiles; i++ {
+		if err := write(r.Dir, fmt.Sprintf("documents/shared/note%03d.txt", i), fmt.Sprintf("Shared directory document %d.\n", i)); err != nil {
+			return nil, err
+		}
+	}
 	if err := r.commit(ctx, "initial packages"); err != nil {
 		return nil, err
 	}
@@ -185,7 +202,7 @@ func Generate(ctx context.Context, root string, options Options) (*Repo, error) 
 		return nil, err
 	}
 	r.MainCommit = strings.TrimSpace(head)
-	r.Branches, r.Worktrees = []string{"main"}, []string{r.Dir}
+	r.Branches, r.Worktrees = []string{r.DefaultBranch}, []string{r.Dir}
 	for i := 1; i < o.Branches; i++ {
 		if _, err := r.Branch(ctx, fmt.Sprintf("synth/b%03d", i), MixedChanges(o.DiffSizes[(i-1)%len(o.DiffSizes)])); err != nil {
 			return nil, err
@@ -262,14 +279,14 @@ func (r *Repo) Branch(ctx context.Context, name string, changes Changes) (branch
 	if err != nil {
 		return "", err
 	}
-	if status != "" || strings.TrimSpace(head) != "main" {
+	if status != "" || strings.TrimSpace(head) != r.DefaultBranch {
 		return "", fmt.Errorf("branch creation requires clean main checkout")
 	}
 	if _, err := r.git(ctx, r.Dir, "checkout", "-q", "-b", name, r.MainCommit); err != nil {
 		return "", err
 	}
 	defer func() {
-		_, restoreErr := r.git(ctx, r.Dir, "checkout", "-q", "main")
+		_, restoreErr := r.git(ctx, r.Dir, "checkout", "-q", r.DefaultBranch)
 		err = errors.Join(err, restoreErr)
 	}()
 	if err := r.apply(r.Dir, changes); err != nil {

@@ -28,11 +28,33 @@ func (s *BranchStore) PrepareMain(ctx context.Context, m layers.Manifest) (MainB
 	r := v.resolverView()
 	sources := map[string]bool{}
 	names := map[string]bool{}
-	batch := MainBatch{Linked: map[string][]*graph.Edge{}}
+	batch := MainBatch{Linked: map[string][]*graph.Edge{}, Shared: map[string][]*graph.Node{}, SharedEdges: map[string][]*graph.Edge{}}
 	physical := s.PhysicalView(s.writeBranch, []string{s.writeBranch})
 	for _, path := range paths {
 		sources[path] = true
-		batch.Files = append(batch.Files, FileReplacement{Path: path, Nodes: r.files[path], Edges: index.Edges(path)})
+		priorShared, err := s.sharedFileIDs(ctx, path)
+		if err != nil {
+			return batch, err
+		}
+		var nodes []*graph.Node
+		batch.Shared[path] = nil
+		for _, n := range index.FileNodes(path) {
+			if index.Shared(n.ID) || priorShared[n.ID] {
+				batch.Shared[path] = append(batch.Shared[path], n)
+			} else {
+				nodes = append(nodes, n)
+			}
+		}
+		var edges []*graph.Edge
+		batch.SharedEdges[path] = nil
+		for _, e := range index.Edges(path) {
+			if index.Shared(e.SourceID) && index.Shared(e.TargetID) {
+				batch.SharedEdges[path] = append(batch.SharedEdges[path], e)
+			} else {
+				edges = append(edges, e)
+			}
+		}
+		batch.Files = append(batch.Files, FileReplacement{Path: path, Nodes: nodes, Edges: edges})
 		old, err := physical.DefinedSymbols(ctx, path)
 		if err != nil {
 			return batch, err

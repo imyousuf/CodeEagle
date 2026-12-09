@@ -21,6 +21,7 @@ func init() {
 
 func newSymbolCmd(method string) *cobra.Command {
 	var limit int
+	var fresh bool
 	c := &cobra.Command{Use: method + " <name-or-id>", Short: "Query symbols and their indexed relationships", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		cfg, err := config.LoadForReading()
 		if err != nil {
@@ -28,13 +29,14 @@ func newSymbolCmd(method string) *cobra.Command {
 		}
 		store := symbolReader(cfg)
 		defer store.Close()
-		result, err := search.Symbols(cmd.Context(), store, search.SymbolRequest{Method: method, Name: args[0], Limit: limit})
+		result, err := search.Symbols(daemon.WithFresh(cmd.Context(), fresh), store, search.SymbolRequest{Method: method, Name: args[0], Limit: limit})
 		if err != nil {
 			return err
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 	}}
 	c.Flags().IntVar(&limit, "limit", 20, "maximum results (up to 200)")
+	c.Flags().BoolVar(&fresh, "fresh", false, "index the caller's latest changes before answering")
 	return c
 }
 

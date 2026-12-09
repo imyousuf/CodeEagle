@@ -11,6 +11,16 @@ import (
 type InProcessRunner struct {
 	Index          func(context.Context, Project) error
 	EnrichMeetings func(context.Context, Project) error
+	QueueChange    func(context.Context, Project, string, string) error
+}
+
+func (r InProcessRunner) Change(ctx context.Context, p Project, root, path string) error {
+	return runProtected(ctx, p, func(ctx context.Context, p Project) error {
+		if r.QueueChange == nil {
+			return fmt.Errorf("no code-lane queue configured")
+		}
+		return r.QueueChange(ctx, p, root, path)
+	})
 }
 
 func runProtected(ctx context.Context, p Project, fn func(context.Context, Project) error) (err error) {

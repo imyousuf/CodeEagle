@@ -46,6 +46,11 @@ func Attribute(projects []Project, path string) (*Project, Kind, bool) {
 	bestLen := -1
 	kind := KindCode
 	for i := range projects {
+		for root := range projects[i].worktrees {
+			if under(path, root) && len(root) > bestLen {
+				best, bestLen, kind = i, len(root), KindCode
+			}
+		}
 		for _, repo := range projects[i].Repos {
 			if under(path, repo) && len(repo) > bestLen {
 				best, bestLen, kind = i, len(repo), KindCode
@@ -96,8 +101,7 @@ func under(path, dir string) bool {
 func WatchRoots(projects []Project) []string {
 	var all []string
 	for _, p := range projects {
-		all = append(all, p.Repos...)
-		all = append(all, p.TranscriptDirs...)
+		all = append(all, WatchPaths(p)...)
 	}
 	return dedupeNested(all)
 }

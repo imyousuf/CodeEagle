@@ -81,7 +81,7 @@ type fixture struct {
 }
 
 func fixtureOptions(minFiles int) synthrepo.Options {
-	return synthrepo.Options{Seed: 42, Files: max(256, minFiles), Packages: 6, History: 3}
+	return synthrepo.Options{Seed: 42, Files: max(256, minFiles), Packages: 6, History: 3, NonCodeFiles: 4}
 }
 
 func envInt(tb testing.TB, key string, fallback int) int {

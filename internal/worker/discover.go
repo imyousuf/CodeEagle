@@ -33,7 +33,8 @@ type Project struct {
 	// Repos are the directories this project indexes, absolute and cleaned.
 	// These, not Root, are what the worker watches: a project's root may hold
 	// far more than it indexes, and the home project is exactly that case.
-	Repos []string
+	Repos     []string
+	worktrees map[string]string // live root -> configured repository root
 	// TranscriptDirs are the directories holding meeting recordings, from
 	// transcripts.sessions_dir. They are kept apart from Repos because a
 	// change in one means `meetings sync` and a change in the other means

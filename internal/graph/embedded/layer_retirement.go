@@ -42,7 +42,7 @@ func (s *BranchStore) HasPendingRetirements(ctx context.Context) (bool, error) {
 	return active, err
 }
 func retiredFamilies(scope string) [][]byte {
-	return [][]byte{[]byte(prefixNode + scope + ":"), []byte(prefixEdge + scope + ":"), []byte(prefixIdxType + scope + ":"), []byte(prefixIdxFile + scope + ":"), []byte(prefixIdxPkg + scope + ":"), []byte(prefixIdxEdge + scope + ":"), []byte(prefixIdxReverseEdge + scope + ":"), []byte(prefixIdxRole + scope + ":"), fileIndexKey(prefixRef, scope), fileIndexKey(prefixSym, scope), fileIndexKey(prefixOwner, scope)}
+	return [][]byte{[]byte(prefixNode + scope + ":"), []byte(prefixEdge + scope + ":"), []byte(prefixIdxType + scope + ":"), []byte(prefixIdxFile + scope + ":"), []byte(prefixIdxPkg + scope + ":"), []byte(prefixIdxEdge + scope + ":"), []byte(prefixIdxReverseEdge + scope + ":"), []byte(prefixIdxRole + scope + ":"), fileIndexKey(prefixRef, scope), fileIndexKey(prefixSym, scope), fileIndexKey(prefixOwner, scope), sharedKey("sn", scope), sharedKey("sf", scope), sharedKey("se", scope), sharedKey("ef", scope)}
 }
 
 // CleanupRetiredLayers performs at most limit key deletions, in independent

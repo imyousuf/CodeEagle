@@ -103,7 +103,10 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 	}
 	backend := idx.layerStore.LayerStorage()
 	manifests := layers.NewStore(backend)
-	def := gitutil.DetectDefaultBranch([]string{root})
+	def, defaultRef, err := gitutil.ResolveDefaultBranch(root)
+	if err != nil {
+		return err
+	}
 	// Replay a durable oversized main publication before inspecting inventory.
 	// Its inventory is the final journal operation, so recovery never plans a
 	// new advance from a partially published repository head.
@@ -187,11 +190,11 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 		}
 		var changes layers.Manifest
 		if mainState.HeadCommit == "" || full || prefixChanged || mainState.ConfigHash != configHash || mainState.RetryPaths != "" {
-			old, err := manifests.MainFiles(ctx, id.RepositoryID, nil)
-			if err != nil {
-				return err
+			old, loadErr := manifests.MainFiles(ctx, id.RepositoryID, nil)
+			if loadErr != nil {
+				return loadErr
 			}
-			changes, err = b.Main(ctx, root, def, def)
+			changes, err = b.Main(ctx, root, def, defaultRef)
 			if err == nil {
 				for path := range old {
 					if _, ok := changes.Files[path]; !ok {
@@ -200,10 +203,10 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 				}
 			}
 		} else {
-			changes, err = b.Committed(ctx, root, def, mainState.HeadCommit, def)
+			changes, err = b.Committed(ctx, root, def, mainState.HeadCommit, defaultRef)
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("build main layer from %s: %w", defaultRef, err)
 		}
 		for path := range failed {
 			delete(changes.Files, path)

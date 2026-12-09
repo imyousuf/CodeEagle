@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,9 +188,6 @@ func (v *maskedView) node(ctx context.Context, id string) (*graph.Node, error) {
 			var n *graph.Node
 			if scope.index != nil {
 				n = scope.index.Node(id)
-				if n != nil && n.FilePath == "" {
-					continue
-				}
 			} else {
 				var err error
 				n, err = getNodeInTxn(txn, scope.name, id)
@@ -197,7 +195,15 @@ func (v *maskedView) node(ctx context.Context, id string) (*graph.Node, error) {
 					continue
 				}
 			}
-			if n == nil || !v.visible(n.FilePath, rank) {
+			if n == nil {
+				continue
+			}
+			var err error
+			n, err = v.visibleNode(ctx, n, rank)
+			if err != nil {
+				return err
+			}
+			if n == nil {
 				continue
 			}
 			v.tag(n, scope.name)
@@ -244,8 +250,16 @@ func (v *maskedView) nodes(ctx context.Context, filter graph.NodeFilter) ([]*gra
 	}
 	err := v.store.read(ctx, func(txn *badger.Txn) error {
 		for rank, scope := range v.scopes {
+			var visibilityErr error
 			visit := func(n *graph.Node) bool {
-				if seen[n.ID] || !v.visible(n.FilePath, rank) {
+				if seen[n.ID] {
+					return true
+				}
+				n, visibilityErr = v.visibleNode(ctx, n, rank)
+				if visibilityErr != nil {
+					return false
+				}
+				if n == nil {
 					return true
 				}
 				seen[n.ID] = true
@@ -257,8 +271,8 @@ func (v *maskedView) nodes(ctx context.Context, filter graph.NodeFilter) ([]*gra
 			}
 			if scope.index != nil {
 				for _, n := range scope.index.Nodes() {
-					if n.FilePath != "" {
-						visit(n)
+					if !visit(n) {
+						break
 					}
 				}
 			} else if physicalScopes == 1 && (filter.FilePath != "" || filter.Type != "" || filter.Package != "") {
@@ -271,12 +285,17 @@ func (v *maskedView) nodes(ctx context.Context, filter graph.NodeFilter) ([]*gra
 					return err
 				}
 				for _, n := range nodes {
-					visit(n)
+					if !visit(n) {
+						break
+					}
 				}
 			} else {
 				if err := scanBranchNodes(txn, scope.name, visit); err != nil {
 					return err
 				}
+			}
+			if visibilityErr != nil {
+				return visibilityErr
 			}
 		}
 		return nil
@@ -313,11 +332,31 @@ func (v *maskedView) edgesWithNodes(ctx context.Context, nodeID string, kind gra
 	}
 	err = v.store.read(ctx, func(txn *badger.Txn) error {
 		for rank, scope := range v.scopes {
+			var sharedErr error
 			visit := func(e *graph.Edge, owner string) {
 				if seen[e.ID] {
 					return
 				}
 				seen[e.ID] = true
+				if e.Properties[parserShared] == "true" {
+					cs, err := sharedEdgeContributors(txn, scope.name, e.ID)
+					if err != nil {
+						sharedErr = err
+						return
+					}
+					found := false
+					for _, path := range slices.Sorted(maps.Keys(cs)) {
+						if v.visible(path, rank) {
+							e = cs[path]
+							owner = path
+							found = true
+							break
+						}
+					}
+					if !found {
+						return
+					}
+				}
 				if owner == "" {
 					owner = e.Properties[PropOwnerPath]
 				}
@@ -365,6 +404,9 @@ func (v *maskedView) edgesWithNodes(ctx context.Context, nodeID string, kind gra
 						visit(e, "")
 					}
 				}
+				if sharedErr != nil {
+					return sharedErr
+				}
 				continue
 			}
 			prefix := []byte(prefixEdge + scope.name + ":")
@@ -380,6 +422,9 @@ func (v *maskedView) edgesWithNodes(ctx context.Context, nodeID string, kind gra
 				visit(&e, "")
 			}
 			it.Close()
+			if sharedErr != nil {
+				return sharedErr
+			}
 		}
 		return nil
 	})

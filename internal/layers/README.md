@@ -35,6 +35,14 @@ nodes, edges or graph index keys. Artifacts remain in the shared `pc` family.
 
 `BuildIndex` loads manifest artifacts into private node/type, symbol,
 reference, token and local-edge maps. Accessors return independent copies.
+Shared parser entities (directories, packages, date hierarchies, topics and
+services) retain all source-file contributions. Within a layer, lexical source
+path order selects the canonical value; masking selects the first surviving
+contribution, so removing one document cannot remove a directory still emitted
+by another. Incompatible types or symbol identities under the same ID remain
+errors. Main stores these contributions under NUL-separated `sn`/`sf` keys and
+shared structural edges under `se`/`ef`, publishing the canonical graph values
+in the same transaction. Layer artifacts need no extra persisted graph rows.
 `internal/daemon/layers.Cache` bounds cached indexes (default 512); each
 request must call it inside the graph store's `Snapshot`. It reads metadata
 in that snapshot and reuses an index only at the same generation. An older

@@ -46,4 +46,14 @@ documented graph-path prefix changes with configuration cardinality. Migration
 status distinguishes proven pending repository IDs from unresolved legacy path
 hints; missing provenance is never inferred from a basename alone.
 
+Smoke regressions use synthrepo's custom default branches, branch-only clones
+and several non-code documents in one directory. They cover remote-only default
+refs and shared directory nodes/edges surviving deletion in main and layers.
+The worker save test starts the public CLI daemon with an isolated registry,
+indexes main, attached and detached views, then edits each without `--fresh`.
+It also discovers a worktree created after worker startup. Each save reports its
+measured visibility latency; the assertion allows two seconds for CI scheduling
+slack against the one-second target. Separate CLI/MCP tests cover explicit
+`--fresh` on find_symbol, refs, callers and impls.
+
 Run: go test -race -count=1 ./internal/e2e/... ./internal/graph/...

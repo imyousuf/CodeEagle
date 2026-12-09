@@ -14,6 +14,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/indexer"
 	"github.com/imyousuf/CodeEagle/internal/parser"
+	"github.com/imyousuf/CodeEagle/internal/parser/generic"
 	"github.com/imyousuf/CodeEagle/internal/parser/golang"
 	"github.com/imyousuf/CodeEagle/internal/parser/manifest"
 	"github.com/imyousuf/CodeEagle/internal/parser/markdown"
@@ -52,6 +53,7 @@ func coreViews(b *testing.B, f *fixture) []view {
 		registry.Register(typescript.NewParser())
 		registry.Register(markdown.NewParser())
 		registry.Register(manifest.NewParser())
+		registry.SetFallback(generic.NewGenericParser(nil, nil, nil, 0))
 		idx := indexer.NewIndexer(indexer.IndexerConfig{
 			GraphStore: g, LayerStore: g, ParserRegistry: registry, Logger: quiet,
 			RepoRoots: []string{dir}, NonGitRoots: map[string]bool{dir: !indexer.IsGitRepo(dir)},

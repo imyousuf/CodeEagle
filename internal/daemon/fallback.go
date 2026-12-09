@@ -32,6 +32,29 @@ func (s *ReadStore) KeywordCandidates(ctx context.Context, terms []string) (*kit
 }
 
 func (s *ReadStore) acquire(ctx context.Context) (graph.Store, func(), error) {
+	if Fresh(ctx) {
+		client, lease, err := ConnectOrLock(ctx, s.Database)
+		if err != nil {
+			return nil, nil, err
+		}
+		if client != nil {
+			return &GraphClient{Client: client, ViewRoot: s.ViewRoot, RepositoryID: s.RepositoryID, Branch: s.Branch}, func() {}, nil
+		}
+		if s.Prepare == nil || s.Open == nil {
+			lease.Close()
+			return nil, nil, errors.New("fresh requires direct store preparation")
+		}
+		if err := s.Prepare(ctx); err != nil {
+			lease.Close()
+			return nil, nil, err
+		}
+		g, err := s.Open(ctx)
+		if err != nil {
+			lease.Close()
+			return nil, nil, err
+		}
+		return g, func() { g.Close(); lease.Close() }, nil
+	}
 	return s.acquirePrepared(ctx, 0)
 }
 func (s *ReadStore) acquirePrepared(ctx context.Context, attempts int) (graph.Store, func(), error) {

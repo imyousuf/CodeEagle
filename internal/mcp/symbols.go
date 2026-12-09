@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/imyousuf/CodeEagle/internal/agents"
+	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/search"
 )
 
@@ -38,7 +39,7 @@ func (t *symbolTool) Description() string {
 	}
 }
 func (t *symbolTool) Parameters() map[string]any {
-	return map[string]any{"type": "object", "required": []string{"name"}, "properties": map[string]any{"name": map[string]any{"type": "string", "description": "Exact simple or qualified symbol name, or node ID"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 20}}}
+	return map[string]any{"type": "object", "required": []string{"name"}, "properties": map[string]any{"fresh": map[string]any{"type": "boolean", "default": false, "description": "Index the caller's latest save before answering"}, "name": map[string]any{"type": "string", "description": "Exact simple or qualified symbol name, or node ID"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 20}}}
 }
 func (t *symbolTool) Execute(ctx context.Context, args map[string]any) (string, bool) {
 	name, ok := args["name"].(string)
@@ -46,6 +47,13 @@ func (t *symbolTool) Execute(ctx context.Context, args map[string]any) (string, 
 		return "name is required", false
 	}
 	r := search.SymbolRequest{Method: t.method, Name: name}
+	if value, ok := args["fresh"]; ok {
+		fresh, ok := value.(bool)
+		if !ok {
+			return "fresh must be a boolean", false
+		}
+		ctx = daemon.WithFresh(ctx, fresh)
+	}
 	if value, ok := args["limit"]; ok {
 		switch n := value.(type) {
 		case float64:

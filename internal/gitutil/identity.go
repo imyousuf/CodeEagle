@@ -155,7 +155,10 @@ func ResolveReadBranches(paths []string) (string, []string, error) {
 	}
 	base := id.CommittedScope()
 	reads := []string{base}
-	def := DetectDefaultBranch(paths)
+	def, _, err := ResolveDefaultBranch(paths[0])
+	if err != nil {
+		return "", nil, err
+	}
 	if def != base {
 		reads = append(reads, def)
 	}
