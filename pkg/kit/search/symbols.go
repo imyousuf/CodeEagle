@@ -20,6 +20,14 @@ type SymbolHit struct {
 	TargetID      string         `json:"target_id,omitempty"`
 	Kind          string         `json:"kind,omitempty"`
 	Resolved      bool           `json:"resolved,omitempty"`
+	// Text is an optional source excerpt; Lines lists its source line numbers.
+	Text  string `json:"text,omitempty"`
+	Lines []int  `json:"lines,omitempty"`
+	// Via identifies the retrieval path.
+	Via string `json:"via,omitempty"`
+	// Confidence is the resolver label: static, typed, dispatch, or low
+	// for ambiguous Python/TypeScript matches.
+	Confidence string `json:"confidence,omitempty"`
 }
 type SymbolResult struct {
 	View              string      `json:"view"`
