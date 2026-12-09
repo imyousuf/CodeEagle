@@ -13,6 +13,7 @@ import (
 
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/transcript"
 	"github.com/imyousuf/CodeEagle/internal/watcher"
@@ -25,6 +26,10 @@ import (
 // the per-node fallback.
 type fileReplacer interface {
 	ReplaceFile(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error
+}
+
+type fileReferenceReplacer interface {
+	ReplaceFileWithReferences(context.Context, string, []*graph.Node, []*graph.Edge, []embedded.FileIndexEntry) error
 }
 
 // IndexerConfig holds configuration for the Indexer.
@@ -368,7 +373,16 @@ func (idx *Indexer) indexContent(ctx context.Context, filePath string, content [
 	for _, node := range result.Nodes {
 		node.UpdatedAt = updatedAt
 	}
-	if replacer, ok := idx.store.(fileReplacer); ok {
+	if replacer, ok := idx.store.(fileReferenceReplacer); ok {
+		bindings := parsecache.CallSiteBindings(relPath, result.CallSites)
+		references := make([]embedded.FileIndexEntry, len(bindings))
+		for i, binding := range bindings {
+			references[i] = embedded.FileIndexEntry(binding)
+		}
+		if err := replacer.ReplaceFileWithReferences(ctx, relPath, result.Nodes, result.Edges, references); err != nil {
+			return fmt.Errorf("replace file %s: %w", relPath, err)
+		}
+	} else if replacer, ok := idx.store.(fileReplacer); ok {
 		if err := replacer.ReplaceFile(ctx, relPath, result.Nodes, result.Edges); err != nil {
 			return fmt.Errorf("replace file %s: %w", relPath, err)
 		}

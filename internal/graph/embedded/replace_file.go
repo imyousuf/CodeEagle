@@ -33,8 +33,14 @@ func (m fileMutation) apply(txn *badger.Txn) error {
 // (or partially written on error), and their callers must serialize writes
 // and retry the whole file on failure. No fallback scope is modified.
 func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error {
+	return s.ReplaceFileWithReferences(ctx, path, nodes, edges, nil)
+}
+
+// ReplaceFileWithReferences atomically replaces graph data and parser evidence
+// using the same generations, notification and oversized-file policy as ReplaceFile.
+func (s *BranchStore) ReplaceFileWithReferences(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge, references []FileIndexEntry) error {
 	for {
-		err := s.replaceFileOnce(ctx, path, nodes, edges)
+		err := s.replaceFileOnce(ctx, path, nodes, edges, references...)
 		if !errors.Is(err, badger.ErrConflict) {
 			return err
 		}
@@ -44,7 +50,7 @@ func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*gra
 	}
 }
 
-func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge) error {
+func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge, references ...FileIndexEntry) error {
 	unlock := s.lockNotifications()
 	defer unlock()
 	if err := ctx.Err(); err != nil {
@@ -55,7 +61,7 @@ func (s *BranchStore) replaceFileOnce(ctx context.Context, path string, nodes []
 		txn.Discard()
 		return err
 	}
-	mutations, err := s.fileMutations(ctx, txn, path, nodes, edges)
+	mutations, err := s.fileMutations(ctx, txn, path, nodes, edges, references...)
 	if err != nil {
 		txn.Discard()
 		return err
@@ -121,7 +127,7 @@ func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMuta
 	return s.commitNotified(txn, committed)
 }
 
-func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path string, nodes []*graph.Node, edges []*graph.Edge) ([]fileMutation, error) {
+func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path string, nodes []*graph.Node, edges []*graph.Edge, references ...FileIndexEntry) ([]fileMutation, error) {
 	b := s.writeBranch
 	if err := validateIndexComponents(b, path); err != nil {
 		return nil, err
@@ -233,6 +239,17 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		if err := putNodeEntries(b, n, set); err != nil {
 			return nil, err
 		}
+	}
+	for _, ref := range references {
+		if ref.FilePath != path || ref.Name == "" || ref.NodeID == "" {
+			return nil, fmt.Errorf("reference does not belong to file %s: %+v", path, ref)
+		}
+		if (ref.Kind == "call" || ref.Kind == "reference") && (ref.Line < 1 || ref.Col < 1) {
+			return nil, fmt.Errorf("invalid site position for %s", ref.Name)
+		}
+	}
+	if err := putFileEntries(prefixRef, b, references, set); err != nil {
+		return nil, err
 	}
 	for _, e := range edges {
 		if err := ctx.Err(); err != nil {

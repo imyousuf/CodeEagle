@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
 	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
@@ -31,9 +33,13 @@ func fileIndexKey(family string, parts ...string) []byte {
 }
 
 func entryKeys(family, scope string, e FileIndexEntry) [][]byte {
+	kind := e.Kind
+	if e.Kind == "call" || e.Kind == "reference" {
+		kind += "\x00" + strconv.Itoa(e.Line) + "\x00" + strconv.Itoa(e.Col)
+	}
 	return [][]byte{
-		fileIndexKey(family, scope, "name", e.Name, e.FilePath, e.NodeID, e.Kind),
-		fileIndexKey(family, scope, "file", e.FilePath, e.Name, e.NodeID, e.Kind),
+		fileIndexKey(family, scope, "name", e.Name, e.FilePath, e.NodeID, kind),
+		fileIndexKey(family, scope, "file", e.FilePath, e.Name, e.NodeID, kind),
 	}
 }
 
@@ -61,7 +67,7 @@ func nodeEntries(n *graph.Node) (refs, syms []FileIndexEntry) {
 	add := func(dst *[]FileIndexEntry, name, kind string) {
 		name = strings.TrimSpace(name)
 		if name != "" {
-			*dst = append(*dst, FileIndexEntry{Name: name, FilePath: n.FilePath, NodeID: n.ID, Kind: kind})
+			*dst = append(*dst, FileIndexEntry{Name: name, FilePath: n.FilePath, NodeID: n.ID, Kind: kind, Line: n.Line})
 		}
 	}
 	for _, prop := range []string{"unresolved_calls", "implements", "bases", "extends"} {
@@ -100,20 +106,38 @@ func validateIndexComponents(parts ...string) error {
 func putNodeEntries(scope string, n *graph.Node, set func([]byte, []byte)) error {
 	refs, syms := nodeEntries(n)
 	for family, entries := range map[string][]FileIndexEntry{prefixRef: refs, prefixSym: syms} {
-		for _, e := range entries {
-			if err := validateIndexComponents(scope, e.Name, e.FilePath, e.NodeID, e.Kind); err != nil {
-				return err
-			}
-			data, err := json.Marshal(e)
-			if err != nil {
-				return err
-			}
-			for _, key := range entryKeys(family, scope, e) {
-				set(key, data)
-			}
+		if err := putFileEntries(family, scope, entries, set); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func putFileEntries(family, scope string, entries []FileIndexEntry, set func([]byte, []byte)) error {
+	for _, e := range entries {
+		if err := validateIndexComponents(scope, e.Name, e.FilePath, e.NodeID, e.Kind); err != nil {
+			return err
+		}
+		data, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		for _, key := range entryKeys(family, scope, e) {
+			set(key, data)
+		}
+	}
+	return nil
+}
+
+func referenceEntries(bindings []parsecache.Binding) []FileIndexEntry {
+	if len(bindings) == 0 {
+		return nil
+	}
+	out := make([]FileIndexEntry, len(bindings))
+	for i, binding := range bindings {
+		out[i] = FileIndexEntry(binding)
+	}
+	return out
 }
 
 func removeFileEntries(txn *badger.Txn, scope, path, nodeID string, del func([]byte)) error {
@@ -171,7 +195,22 @@ func (s *BranchStore) readEntries(ctx context.Context, family, direction, value 
 					}
 				}
 			}
-			return out, nil
+			if family == prefixRef {
+				for _, entry := range referenceEntries(scope.index.ReferenceBindings()) {
+					if (direction == "name" && entry.Name == value) || (direction == "file" && entry.FilePath == value) {
+						out = append(out, entry)
+					}
+				}
+			}
+			seen := map[FileIndexEntry]bool{}
+			unique := out[:0]
+			for _, entry := range out {
+				if !seen[entry] {
+					seen[entry] = true
+					unique = append(unique, entry)
+				}
+			}
+			return unique, nil
 		}
 	}
 	if err := validateIndexComponents(s.writeBranch, value); err != nil {

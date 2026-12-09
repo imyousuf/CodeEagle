@@ -29,6 +29,11 @@ func (s *BranchStore) PrepareMain(ctx context.Context, m layers.Manifest) (MainB
 	sources := map[string]bool{}
 	names := map[string]bool{}
 	batch := MainBatch{Linked: map[string][]*graph.Edge{}, Shared: map[string][]*graph.Node{}, SharedEdges: map[string][]*graph.Edge{}}
+	references := map[string][]FileIndexEntry{}
+	for _, binding := range index.ReferenceBindings() {
+		entry := FileIndexEntry(binding)
+		references[entry.FilePath] = append(references[entry.FilePath], entry)
+	}
 	physical := s.PhysicalView(s.writeBranch, []string{s.writeBranch})
 	for _, path := range paths {
 		sources[path] = true
@@ -54,7 +59,7 @@ func (s *BranchStore) PrepareMain(ctx context.Context, m layers.Manifest) (MainB
 				edges = append(edges, e)
 			}
 		}
-		batch.Files = append(batch.Files, FileReplacement{Path: path, Nodes: nodes, Edges: edges})
+		batch.Files = append(batch.Files, FileReplacement{Path: path, Nodes: nodes, Edges: edges, References: references[path]})
 		old, err := physical.DefinedSymbols(ctx, path)
 		if err != nil {
 			return batch, err

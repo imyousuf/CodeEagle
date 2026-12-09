@@ -67,6 +67,7 @@ func parseEntry(ctx context.Context, k Key, p parser.Parser, content []byte) (*E
 		return nil, fmt.Errorf("parser returned nil result")
 	}
 	entry := &Entry{FilePath: k.Path, Language: result.Language, Nodes: result.Nodes, Tokens: map[string][]string{}}
+	entry.References = CallSiteBindings(k.Path, result.CallSites)
 	ids := map[string]bool{}
 	for _, n := range result.Nodes {
 		if n == nil {
@@ -75,7 +76,7 @@ func parseEntry(ctx context.Context, k Key, p parser.Parser, content []byte) (*E
 		ids[n.ID] = true
 		add := func(dst *[]Binding, name, kind string) {
 			if name = strings.TrimSpace(name); name != "" {
-				*dst = append(*dst, Binding{Name: name, FilePath: n.FilePath, NodeID: n.ID, Kind: kind})
+				*dst = append(*dst, Binding{Name: name, FilePath: n.FilePath, NodeID: n.ID, Kind: kind, Line: n.Line})
 			}
 		}
 		for _, prop := range []string{"unresolved_calls", "implements", "bases", "extends"} {
@@ -117,4 +118,21 @@ func parseEntry(ctx context.Context, k Key, p parser.Parser, content []byte) (*E
 		}
 	}
 	return entry, nil
+}
+
+// CallSiteBindings keeps positional evidence separate from graph node output.
+// Both cached layers and direct non-git indexing use this conversion.
+func CallSiteBindings(path string, sites []parser.CallSite) []Binding {
+	if len(sites) == 0 {
+		return nil
+	}
+	out := make([]Binding, 0, len(sites))
+	for _, site := range sites {
+		kind := "reference"
+		if site.IsCall {
+			kind = "call"
+		}
+		out = append(out, Binding{Name: site.Name, FilePath: path, NodeID: site.CallerID, Kind: kind, Line: site.Line, Col: site.Col, Qual: site.Qual, QualKind: site.QualKind, ImportPath: site.ImportPath, RecvType: site.RecvType})
+	}
+	return out
 }

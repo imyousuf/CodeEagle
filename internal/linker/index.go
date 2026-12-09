@@ -8,10 +8,12 @@ import (
 // FileIndexEntry is persisted parser evidence used by both materialisation and
 // read-time resolution. Its shape is independent of the storage backend.
 type FileIndexEntry struct {
-	Name     string
-	FilePath string
-	NodeID   string
-	Kind     string
+	Name                                 string
+	FilePath                             string
+	NodeID                               string
+	Kind                                 string
+	Line, Col                            int
+	Qual, QualKind, ImportPath, RecvType string
 }
 
 type changeStore interface {

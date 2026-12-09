@@ -32,11 +32,22 @@ file-index property/type rules. Parser-local edges must have both endpoints in
 the parse result; materialized linker edges do not belong here. No timestamps,
 model enrichment, scope-specific writes or linker mutations are added.
 
-Values have a `PC` + version-byte header (currently 1), followed by a Go gob
+Values have a `PC` + version-byte header (currently 2), followed by a Go gob
 Entry. This preserves raw Git filename and string bytes, including non-UTF8.
 Changing the wire format requires a version change; unsupported/corrupt records
 return errors. Normal Badger value/transaction limits apply; writes are atomic.
 No existing graph/vector format or golden is changed.
+
+PC1 entries remain readable for pinned snapshots. `GetOrParse` regenerates
+legacy Go entries, while Python/TS and other PC1 languages remain cache hits.
+Go uses `go/classified-v2`; language-specific identities live in
+`parser.ClassifiedVersion`. Manifest freshness tracks those identities without
+changing unrelated files' configuration hashes. Go references additionally
+preserve callee line/column, qualifier, qualifier kind, import path and receiver
+type in bindings. File replacements carry references as a separate sidecar,
+published in the same transaction as the nodes/edges into reference indexes.
+Graph nodes and their JSON/embedding text carry no call-site metadata.
+Binding kinds `call` and `reference` distinguish invocations from values/types.
 
 Git plumbing: `RawDiff(ctx, repo, base, head)` resolves revisions to trees and
 runs `git diff --raw -z --no-abbrev`. It returns full old/new OIDs, modes,

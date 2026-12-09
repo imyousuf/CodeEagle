@@ -13,9 +13,10 @@ import (
 )
 
 type FileReplacement struct {
-	Path  string
-	Nodes []*graph.Node
-	Edges []*graph.Edge
+	Path       string
+	Nodes      []*graph.Node
+	Edges      []*graph.Edge
+	References []FileIndexEntry // parser evidence, never graph node properties
 }
 type MainBatch struct {
 	Files     []FileReplacement
@@ -70,7 +71,7 @@ func (s *BranchStore) PublishMain(ctx context.Context, b MainBatch) error {
 	defer txn.Discard()
 	var deletes, sets []fileMutation
 	for _, f := range b.Files {
-		ms, err := s.fileMutations(ctx, txn, f.Path, f.Nodes, f.Edges)
+		ms, err := s.fileMutations(ctx, txn, f.Path, f.Nodes, f.Edges, f.References...)
 		if err != nil {
 			return err
 		}

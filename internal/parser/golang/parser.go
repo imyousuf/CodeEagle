@@ -30,12 +30,13 @@ func (p *GoParser) Extensions() []string {
 
 func (p *GoParser) ParseFile(filePath string, content []byte) (*parser.ParseResult, error) {
 	fset := token.NewFileSet()
-	file, err := goparser.ParseFile(fset, filePath, content, goparser.ParseComments)
+	file, err := goparser.ParseFile(fset, filePath, content, goparser.ParseComments|goparser.SkipObjectResolution)
 	if err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", filePath, err)
 	}
 
 	e := &extractor{
+		content:  content,
 		fset:     fset,
 		file:     file,
 		filePath: filePath,
@@ -43,10 +44,11 @@ func (p *GoParser) ParseFile(filePath string, content []byte) (*parser.ParseResu
 	e.extract()
 
 	return &parser.ParseResult{
-		Nodes:    e.nodes,
-		Edges:    e.edges,
-		FilePath: filePath,
-		Language: parser.LangGo,
+		CallSites: e.callSites,
+		Nodes:     e.nodes,
+		Edges:     e.edges,
+		FilePath:  filePath,
+		Language:  parser.LangGo,
 	}, nil
 }
 
@@ -55,11 +57,14 @@ var testFuncPrefixes = []string{"Test", "Benchmark", "Example", "Fuzz"}
 
 // extractor walks a Go AST and builds graph nodes and edges.
 type extractor struct {
-	fset     *token.FileSet
-	file     *ast.File
-	filePath string
-	nodes    []*graph.Node
-	edges    []*graph.Edge
+	content   []byte
+	callSites []parser.CallSite
+	callKinds map[token.Pos]string
+	fset      *token.FileSet
+	file      *ast.File
+	filePath  string
+	nodes     []*graph.Node
+	edges     []*graph.Edge
 
 	pkgNodeID  string
 	fileNodeID string
@@ -91,6 +96,7 @@ func (e *extractor) extract() {
 	e.extractHTTPClientCalls()
 	e.extractImplementsEdges()
 	e.buildCallMaps()
+	e.extractCallSites()
 	e.extractFunctionCalls()
 }
 
@@ -1029,7 +1035,7 @@ func (e *extractor) extractFunctionCalls() {
 				return true
 			}
 
-			switch funExpr := call.Fun.(type) {
+			switch funExpr := unwrap(call.Fun).(type) {
 			case *ast.SelectorExpr:
 				callee := funExpr.Sel.Name
 
@@ -1077,7 +1083,7 @@ func (e *extractor) extractFunctionCalls() {
 				// pkg.Func() or receiver.Method()
 				if ident, ok := funExpr.X.(*ast.Ident); ok {
 					// Check if it's an import-qualified call
-					if depID, ok := e.importAliasMap[ident.Name]; ok {
+					if depID, ok := e.importAliasMap[ident.Name]; ok && e.callKinds[funExpr.Sel.Pos()] == "import" {
 						e.edges = append(e.edges, &graph.Edge{
 							ID:       edgeID(enclosingNodeID, depID, string(graph.EdgeCalls)+":"+callee),
 							Type:     graph.EdgeCalls,
@@ -1092,7 +1098,10 @@ func (e *extractor) extractFunctionCalls() {
 			case *ast.Ident:
 				// Direct call: helper()
 				name := funExpr.Name
-				if goBuiltins[name] {
+				if goBuiltins[name] && e.callKinds[funExpr.Pos()] == "" {
+					return true
+				}
+				if e.callKinds[funExpr.Pos()] == "unknown" {
 					return true
 				}
 				if targetID, ok := e.funcNameMap[name]; ok {
@@ -1242,6 +1251,12 @@ func typeExprString(expr ast.Expr) string {
 		return "interface{}"
 	case *ast.IndexExpr:
 		return typeExprString(t.X) + "[" + typeExprString(t.Index) + "]"
+	case *ast.IndexListExpr:
+		args := make([]string, len(t.Indices))
+		for i, arg := range t.Indices {
+			args[i] = typeExprString(arg)
+		}
+		return typeExprString(t.X) + "[" + strings.Join(args, ", ") + "]"
 	default:
 		return fmt.Sprintf("%T", expr)
 	}

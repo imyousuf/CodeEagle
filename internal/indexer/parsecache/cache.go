@@ -34,7 +34,11 @@ func (k Key) Bytes() ([]byte, error) {
 
 // Binding preserves parser evidence even if graph linking later clears the
 // corresponding mutable node property. Kind names the parser property/type.
-type Binding struct{ Name, FilePath, NodeID, Kind string }
+type Binding struct {
+	Name, FilePath, NodeID, Kind         string
+	Line, Col                            int
+	Qual, QualKind, ImportPath, RecvType string
+}
 type Entry struct {
 	FilePath   string
 	Language   parser.Language
@@ -47,7 +51,8 @@ type Entry struct {
 
 // The value version is independent of the caller's parser version. Gob keeps
 // arbitrary filename/string bytes lossless, including non-UTF8 Git paths.
-var valueMagic = []byte{'P', 'C', 1}
+var valueMagic = []byte{'P', 'C', 2}
+var legacyMagic = []byte{'P', 'C', 1}
 
 func encode(entry *Entry, path string) ([]byte, error) {
 	if entry == nil {
@@ -68,7 +73,7 @@ func encode(entry *Entry, path string) ([]byte, error) {
 	return b.Bytes(), nil
 }
 func decode(data []byte) (*Entry, error) {
-	if !bytes.HasPrefix(data, valueMagic) {
+	if !bytes.HasPrefix(data, valueMagic) && !bytes.HasPrefix(data, legacyMagic) {
 		return nil, errors.New("unsupported parse cache value format")
 	}
 	var entry Entry
@@ -131,6 +136,22 @@ func (c *Cache) read(ctx context.Context, key []byte) ([]byte, bool, error) {
 	}
 	return data, err == nil, err
 }
+
+func (c *Cache) readForParse(ctx context.Context, key []byte) ([]byte, bool, error) {
+	data, hit, err := c.read(ctx, key)
+	// Read-only snapshots may still reference old Go artifacts. Keep Get
+	// lossless, but regenerate Go evidence whenever a parser is available.
+	if err == nil && hit && bytes.HasPrefix(data, legacyMagic) {
+		entry, e := decode(data)
+		if e != nil {
+			return nil, false, e
+		}
+		if entry.Language == parser.LangGo {
+			return nil, false, nil
+		}
+	}
+	return data, hit, err
+}
 func (c *Cache) write(ctx context.Context, key, data []byte) error {
 	if c.db == nil {
 		return errors.New("parse cache requires a database")
@@ -175,7 +196,7 @@ func (c *Cache) GetOrParse(ctx context.Context, k Key, parse func(context.Contex
 	if err != nil {
 		return nil, false, err
 	}
-	data, hit, err := c.read(ctx, key)
+	data, hit, err := c.readForParse(ctx, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -201,7 +222,7 @@ func (c *Cache) GetOrParse(ctx context.Context, k Key, parse func(context.Contex
 	c.flights[string(key)] = f
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); delete(c.flights, string(key)); close(f.done); c.mu.Unlock() }()
-	data, hit, err = c.read(ctx, key)
+	data, hit, err = c.readForParse(ctx, key)
 	if err == nil && !hit {
 		if parse == nil {
 			err = errors.New("parse cache miss requires a loader")

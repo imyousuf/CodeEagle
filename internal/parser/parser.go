@@ -48,10 +48,47 @@ var FileExtensions = map[Language][]string{
 
 // ParseResult holds the extracted nodes and edges from parsing a file.
 type ParseResult struct {
-	Nodes    []*graph.Node
-	Edges    []*graph.Edge
-	FilePath string
-	Language Language
+	CallSites []CallSite
+	Nodes     []*graph.Node
+	Edges     []*graph.Edge
+	FilePath  string
+	Language  Language
+}
+
+// CallSite preserves syntactic evidence without requiring cross-package type
+// checking. Positions point at the callee identifier, using one-based bytes.
+type CallSite struct {
+	CallerID   string
+	Name       string
+	Qual       string
+	QualKind   string // bare|import|recv_field|local|param|assert|anon_iface|unknown
+	ImportPath string
+	RecvType   string
+	Line, Col  int
+	IsCall     bool
+}
+
+// ClassifiedVersion changes only when that language's parser evidence changes.
+// Keeping these identities separate lets a Go upgrade reuse Python/TS blobs.
+func ClassifiedVersion(lang Language) string {
+	version := classifiedVersions[lang]
+	if version == "" {
+		version = "1"
+	}
+	return string(lang) + "/classified-v" + version
+}
+
+var classifiedVersions = map[Language]string{
+	LangGo: "2", LangPython: "1", LangTypeScript: "1", LangJavaScript: "1", LangJava: "1", LangHTML: "1", LangMarkdown: "1", LangMakefile: "1", LangShell: "1", LangTerraform: "1", LangYAML: "1", LangManifest: "1", LangRust: "1", LangCSharp: "1", LangRuby: "1",
+}
+
+// ClassifiedVersions returns an owned snapshot for manifest freshness checks.
+func ClassifiedVersions() map[Language]string {
+	out := make(map[Language]string, len(classifiedVersions))
+	for lang := range classifiedVersions {
+		out[lang] = ClassifiedVersion(lang)
+	}
+	return out
 }
 
 // Parser defines the interface for language-specific source code parsers.

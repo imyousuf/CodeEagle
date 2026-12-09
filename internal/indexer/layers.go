@@ -119,6 +119,13 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 	if configHash == "" {
 		configHash, _ = parsecache.HashConfig(struct{ Transcripts bool }{idx.markTranscripts})
 	}
+	// Manifest freshness includes parser identities, while each file's cache
+	// key retains the language-independent config hash. An identity upgrade
+	// inventories main again but only misses blobs for the changed language.
+	manifestConfigHash, _ := parsecache.HashConfig(struct {
+		Config   string
+		Versions map[parser.Language]string
+	}{configHash, parser.ClassifiedVersions()})
 	b := layers.Builder{Cache: backend.Cache(), RepositoryID: id.RepositoryID, PathPrefix: prefix, Select: func(path string) (parser.Parser, string, string) {
 		rel := strings.TrimPrefix(path, prefix+"/")
 		if prefix == "" {
@@ -131,7 +138,7 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 		if !ok {
 			return nil, "", ""
 		}
-		return layerParser{p, idx.markTranscripts}, string(p.Language()) + "/classified-v1", configHash
+		return layerParser{p, idx.markTranscripts}, parser.ClassifiedVersion(p.Language()), configHash
 	}}
 	failed := map[string]bool{}
 	preserve := func(prior map[string]layers.File) func(string, error) (layers.File, bool) {
@@ -180,7 +187,7 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 	// Bootstrap main from its ref even when the first caller is a feature worktree.
 	// A feature sync never advances an already materialized main.
 	prefixChanged := mainState.HeadCommit != "" && mainState.PathPrefix != prefix
-	if mainState.HeadCommit == "" || id.CommittedScope() == def || prefixChanged {
+	if mainState.HeadCommit == "" || id.CommittedScope() == def || prefixChanged || mainState.ConfigHash != manifestConfigHash {
 		b.Failed = func(path string, e error) (layers.File, bool) {
 			prior, loadErr := manifests.MainFiles(ctx, id.RepositoryID, []string{path})
 			if loadErr != nil {
@@ -189,7 +196,7 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 			return preserve(prior)(path, e)
 		}
 		var changes layers.Manifest
-		if mainState.HeadCommit == "" || full || prefixChanged || mainState.ConfigHash != configHash || mainState.RetryPaths != "" {
+		if mainState.HeadCommit == "" || full || prefixChanged || mainState.ConfigHash != manifestConfigHash || mainState.RetryPaths != "" {
 			old, loadErr := manifests.MainFiles(ctx, id.RepositoryID, nil)
 			if loadErr != nil {
 				return loadErr
@@ -211,7 +218,7 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 		for path := range failed {
 			delete(changes.Files, path)
 		}
-		changes.ConfigHash = configHash
+		changes.ConfigHash = manifestConfigHash
 		changes.PathPrefix = prefix
 		changes.PreviousPrefix = mainState.PreviousPrefix
 		changes.PrefixChanged = mainState.PrefixChanged
@@ -267,7 +274,7 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 		if err != nil {
 			return err
 		}
-		m.ConfigHash = configHash
+		m.ConfigHash = manifestConfigHash
 		m.PathPrefix = prefix
 		m.RetryPaths = layerRetries(failed)
 		if _, err := manifests.ReplaceRepository(ctx, m, prior.Generation); err != nil {

@@ -46,7 +46,7 @@ func (v *maskedView) resolverView() *resolutionView {
 		}
 		for _, ref := range scope.index.ReferenceBindings() {
 			if v.visible(ref.FilePath, rank) {
-				r.refs[ref.FilePath] = append(r.refs[ref.FilePath], FileIndexEntry{Name: ref.Name, FilePath: ref.FilePath, NodeID: ref.NodeID, Kind: ref.Kind})
+				r.refs[ref.FilePath] = append(r.refs[ref.FilePath], FileIndexEntry(ref))
 			}
 		}
 	}
