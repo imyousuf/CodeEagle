@@ -3,6 +3,7 @@ package embedded
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
@@ -285,6 +286,9 @@ func (s *BranchStore) OwnedEdges(ctx context.Context, path string) ([]*graph.Edg
 				return err
 			}
 			e, err := getEdgeInTxn(txn, s.writeBranch, id)
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				continue // a stale owner row; the next replacement removes it
+			}
 			if err != nil {
 				return err
 			}

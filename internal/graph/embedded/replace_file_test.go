@@ -333,3 +333,30 @@ func TestReplaceFileDropsRowsOfMissingEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An owner row whose edge is gone must not fail a reader or the linker's
+// replacement of a file's linked edges; the replacement also removes it.
+func TestStaleOwnerRowsAreSkippedAndDropped(t *testing.T) {
+	s := newTestStore(t)
+	seedReplacement(t, s)
+	ctx := context.Background()
+	b := s.writeBranch
+	stale := fileIndexKey(prefixOwner, b, "a.go", "gone")
+	if err := s.db.Update(func(txn *badger.Txn) error { return txn.Set(stale, nil) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.OwnedEdges(ctx, "a.go"); err != nil {
+		t.Fatalf("OwnedEdges over a stale row: %v", err)
+	}
+	if err := s.ReplaceLinkedEdges(ctx, "a.go", nil); err != nil {
+		t.Fatalf("ReplaceLinkedEdges over a stale row: %v", err)
+	}
+	if err := s.db.View(func(txn *badger.Txn) error {
+		if _, err := txn.Get(stale); !errors.Is(err, badger.ErrKeyNotFound) {
+			t.Errorf("stale owner row remains (%v)", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

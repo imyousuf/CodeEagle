@@ -3,6 +3,7 @@ package embedded
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/dgraph-io/badger/v4"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
@@ -26,6 +27,13 @@ func (s *BranchStore) ReplaceLinkedEdges(ctx context.Context, path string, edges
 		}
 		for _, id := range ids {
 			e, err := getEdgeInTxn(txn, s.writeBranch, id)
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				// An owner row left by older code; its edge is already gone.
+				if err := txn.Delete(fileIndexKey(prefixOwner, s.writeBranch, path, id)); err != nil {
+					return err
+				}
+				continue
+			}
 			if err != nil {
 				return err
 			}

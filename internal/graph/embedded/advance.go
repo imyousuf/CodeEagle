@@ -248,6 +248,11 @@ func (s *BranchStore) linkMutations(ctx context.Context, txn *badger.Txn, linked
 		}
 		for _, id := range ids {
 			e, err := getEdgeInTxn(txn, s.writeBranch, id)
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				// An owner row left by older code; its edge is already gone.
+				out = append(out, fileMutation{key: fileIndexKey(prefixOwner, s.writeBranch, path, id), remove: true})
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
