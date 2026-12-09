@@ -366,6 +366,12 @@ func (r *viewEdgeResolver) ResolveTarget(id string, kind graph.EdgeType) ([]*gra
 	if kind != graph.EdgeCalls {
 		return nil, nil, false
 	}
+	// Targeted resolution covers Go only. Any other target (Python and
+	// TypeScript functions, their re-exports, non-Go dependencies) takes
+	// the full alias-aware resolver rather than an empty "handled" answer.
+	if target, err := r.view.node(r.ctx, id); err != nil || target.Language != "go" {
+		return nil, nil, false
+	}
 	edges, replaces, err := r.view.resolveTargetedCalls(r.ctx, r.cache, id)
 	if err != nil {
 		return nil, nil, false
