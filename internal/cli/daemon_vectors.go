@@ -2,14 +2,57 @@ package cli
 
 import (
 	"context"
+	"os"
+	"strings"
+
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/embedding"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
+	"github.com/imyousuf/CodeEagle/pkg/kit/embedding/ollama"
+	"github.com/imyousuf/CodeEagle/pkg/kit/embedding/vertex"
 )
+
+func init() {
+	// The vector handle embeds with whatever DetectProvider returns, and that
+	// open is not in this file. Replacing the factories is the seam that puts
+	// the query LRU on the daemon's provider before the first where or rag.
+	if workerCommand() {
+		vectorstore.EnableModelWarmup()
+	}
+	embedding.RegisterProvider(ollama.Name, vectorstore.NewCachingOllama)
+	embedding.RegisterProvider(vertex.Name, vectorstore.NewCachingVertex)
+}
+
+// workerCommand reports whether this process is the long-running worker.
+// That process opens the vector handle at start, which is when the model is
+// warmed. A one-shot command embeds its own query and then exits.
+func workerCommand() bool {
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			return arg == "worker"
+		}
+		name, _, hasValue := strings.Cut(arg, "=")
+		if hasValue {
+			continue
+		}
+		switch name {
+		case "--config", "--db-path", "--branch", "--project-name", "-p":
+			i++
+		}
+	}
+	return false
+}
 
 func commandAgentVectors(ctx context.Context, cfg *config.Config, s *embedded.BranchStore, branch string) (*vectorstore.VectorStore, func()) {
 	if o, ok := ctx.Value(daemonOwnerKey{}).(*daemonOwner); ok {
+		vectorstore.Warm(o.vectors)
 		return o.vectors, func() {}
 	}
 	vs := openAgentVectorStore(cfg, s, branch)
@@ -47,6 +90,7 @@ func syncStore(ctx context.Context, cfg *config.Config, paths []string) (*embedd
 
 func commandVectors(ctx context.Context, cfg *config.Config, s *embedded.BranchStore, branch string, write bool, log func(string, ...any)) (*vectorstore.VectorStore, func(), error) {
 	if o, ok := ctx.Value(daemonOwnerKey{}).(*daemonOwner); ok {
+		vectorstore.Warm(o.vectors)
 		return o.vectors, func() {}, nil
 	}
 	var vs *vectorstore.VectorStore
