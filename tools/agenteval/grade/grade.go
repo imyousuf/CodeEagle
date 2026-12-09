@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/imyousuf/CodeEagle/tools/agenteval/agent"
 )
@@ -33,17 +35,66 @@ type Result struct {
 	Error                 string       `json:"error,omitempty"`
 }
 
-var citation = regexp.MustCompile("([A-Za-z0-9_./@+-]+):([0-9]+)(?:-([0-9]+))?")
+var (
+	markdownLinkRE = regexp.MustCompile(`\[([^\]]*)\]\(([^)\s]+)\)`)
+	nonFileURLRE   = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftp|ssh|git|postgres(?:ql)?|mysql|redis|grpc|mailto)://\S+|\bmailto:\S+`)
+	colonCiteRE    = regexp.MustCompile(`([A-Za-z0-9_./@+\[\]-]+):([0-9]+)(?:-([0-9]+)|:([0-9]+))?`)
+	anchorCiteRE   = regexp.MustCompile(`([A-Za-z0-9_./@+\[\]-]+)#L([0-9]+)(?:-L?([0-9]+))?`)
+	backtickRE     = regexp.MustCompile("`([^`\\s]+)`")
+)
+
+var knownFileExts = map[string]bool{
+	".go": true, ".py": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true,
+	".mjs": true, ".cjs": true, ".yaml": true, ".yml": true, ".json": true, ".jsonl": true,
+	".md": true, ".markdown": true, ".toml": true, ".sql": true, ".sh": true, ".bash": true,
+	".zsh": true, ".proto": true, ".mod": true, ".sum": true, ".work": true, ".txt": true,
+	".cfg": true, ".conf": true, ".ini": true, ".env": true, ".html": true, ".htm": true,
+	".css": true, ".scss": true, ".sass": true, ".less": true, ".xml": true, ".csv": true,
+	".tsv": true, ".tf": true, ".tfvars": true, ".hcl": true, ".rs": true, ".java": true,
+	".kt": true, ".kts": true, ".scala": true, ".c": true, ".h": true, ".cpp": true,
+	".cc": true, ".cxx": true, ".hpp": true, ".hh": true, ".cs": true, ".rb": true,
+	".php": true, ".swift": true, ".vue": true, ".svelte": true, ".astro": true,
+	".graphql": true, ".gql": true, ".prisma": true, ".mk": true, ".lock": true,
+	".dockerfile": true, ".gitignore": true, ".gitattributes": true, ".editorconfig": true,
+	".npmrc": true, ".nvmrc": true, ".tmpl": true, ".tpl": true, ".gotmpl": true,
+	".golden": true, ".snap": true, ".patch": true, ".diff": true, ".log": true,
+	".svg": true, ".png": true, ".jpg": true, ".jpeg": true, ".pdf": true, ".docx": true,
+	".vtt": true, ".srt": true,
+}
+
+var knownExtensionlessFiles = map[string]bool{
+	"Makefile": true, "Dockerfile": true, "Procfile": true, "Justfile": true,
+	"Jenkinsfile": true, "Vagrantfile": true, "Gemfile": true, "Rakefile": true,
+	"Brewfile": true, "Taskfile": true, "Caddyfile": true, "Containerfile": true,
+	"LICENSE": true, "README": true, "CHANGELOG": true, "OWNERS": true, "CODEOWNERS": true,
+}
+
+var importPathPrefixes = []string{
+	"github.com/", "golang.org/", "gopkg.in/", "google.golang.org/", "k8s.io/", "sigs.k8s.io/",
+}
 
 func safeFile(repo, path string) (string, error) {
 	if filepath.IsAbs(path) {
 		return "", fmt.Errorf("absolute evidence path")
 	}
+	return resolveInRepo(repo, path, false)
+}
+
+func resolveInRepo(repo, path string, allowAbs bool) (string, error) {
 	base, e := filepath.EvalSymlinks(repo)
 	if e != nil {
 		return "", e
 	}
-	full, e := filepath.EvalSymlinks(filepath.Join(base, filepath.FromSlash(path)))
+	var candidate string
+	if filepath.IsAbs(path) {
+		if !allowAbs {
+			return "", fmt.Errorf("absolute evidence path")
+		}
+		candidate = filepath.Clean(path)
+	} else {
+		candidate = filepath.Join(base, filepath.FromSlash(path))
+	}
+	full, e := filepath.EvalSymlinks(candidate)
 	if e != nil {
 		return "", e
 	}
@@ -51,13 +102,25 @@ func safeFile(repo, path string) (string, error) {
 	if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("evidence escapes repository")
 	}
+	info, e := os.Stat(full)
+	if e != nil {
+		return "", e
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("path is a directory")
+	}
 	return full, nil
 }
+
 func readLines(repo, path string) ([]string, error) {
 	p, e := safeFile(repo, path)
 	if e != nil {
 		return nil, e
 	}
+	return readFileLines(p)
+}
+
+func readFileLines(p string) ([]string, error) {
 	b, e := os.ReadFile(p)
 	if e != nil {
 		return nil, e
@@ -67,6 +130,7 @@ func readLines(repo, path string) ([]string, error) {
 	}
 	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"), nil
 }
+
 func Recall(required, got []string) float64 {
 	want := map[string]bool{}
 	have := map[string]bool{}
@@ -87,25 +151,280 @@ func Recall(required, got []string) float64 {
 	}
 	return float64(n) / float64(len(want))
 }
+
+func stripFencedCodeBlocks(s string) string {
+	lines := strings.Split(s, "\n")
+	var out []string
+	var fence string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if fence == "" {
+			if strings.HasPrefix(trimmed, "```") {
+				fence = "```"
+				out = append(out, "")
+				continue
+			}
+			if strings.HasPrefix(trimmed, "~~~") {
+				fence = "~~~"
+				out = append(out, "")
+				continue
+			}
+			out = append(out, line)
+		} else {
+			if strings.HasPrefix(trimmed, fence) {
+				fence = ""
+			}
+			out = append(out, "")
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func trimUnbalancedBracket(p string) string {
+	for strings.Count(p, "[") > strings.Count(p, "]") {
+		idx := strings.LastIndex(p, "[")
+		if idx < 0 {
+			break
+		}
+		p = p[idx+1:]
+	}
+	return p
+}
+
+func allNumericSegments(p string) bool {
+	if p == "" {
+		return true
+	}
+	hasDigit := false
+	for _, r := range p {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == '.' || r == '/' || r == '-' || r == 'T' || r == 'Z':
+		default:
+			return false
+		}
+	}
+	return hasDigit
+}
+
+func hasKnownFileName(p string) bool {
+	base := filepath.Base(filepath.FromSlash(p))
+	if knownExtensionlessFiles[base] {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	if ext != "" && knownFileExts[ext] {
+		return true
+	}
+	return false
+}
+
+func isPlausibleFilePath(p string, hasLine bool) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.Contains(p, "://") || allNumericSegments(p) {
+		return false
+	}
+	if strings.ContainsAny(p, "*?<>\"'{}$") {
+		return false
+	}
+	for _, pref := range importPathPrefixes {
+		if strings.HasPrefix(p, pref) && !hasKnownFileName(p) {
+			return false
+		}
+	}
+	hasSlash := strings.Contains(p, "/")
+	if !hasLine {
+		// Bare backticked paths without a line number require a directory separator
+		// and a known file name/extension so prose mentions like `sync.go`,
+		// directories like `internal/cli`, or routes like `/api/v1/users` are not
+		// miscounted as missing files.
+		return hasSlash && hasKnownFileName(p)
+	}
+	return hasKnownFileName(p)
+}
+
+// trackedFiles caches git ls-files per repository copy.
+var (
+	trackedMu    sync.Mutex
+	trackedCache = map[string][]string{}
+)
+
+// suffixMatches returns absolute paths of tracked files whose repository path
+// is path or ends with "/"+path. Absolute or parent-relative paths never match.
+func suffixMatches(repo, path string) []string {
+	path = strings.TrimPrefix(filepath.ToSlash(path), "./")
+	if path == "" || filepath.IsAbs(path) || strings.HasPrefix(path, "../") {
+		return nil
+	}
+	trackedMu.Lock()
+	files, ok := trackedCache[repo]
+	if !ok {
+		out, err := exec.Command("git", "-C", repo, "ls-files", "-z").Output()
+		if err == nil {
+			for _, f := range strings.Split(string(out), "\x00") {
+				if f != "" {
+					files = append(files, f)
+				}
+			}
+		}
+		trackedCache[repo] = files
+	}
+	trackedMu.Unlock()
+	var out []string
+	for _, f := range files {
+		if f == path || strings.HasSuffix(f, "/"+path) {
+			out = append(out, filepath.Join(repo, f))
+		}
+	}
+	return out
+}
+
 func InvalidCitations(repo, answer string) []string {
 	var bad []string
 	seen := map[string]bool{}
-	for _, m := range citation.FindAllStringSubmatch(answer, -1) {
-		path := strings.TrimSpace(m[1])
+	lineCache := map[string][]string{}
+	recordBad := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw != "" && !seen[raw] {
+			seen[raw] = true
+			bad = append(bad, raw)
+		}
+	}
+	check := func(raw, path string, hasLine bool, start, end int) {
+		path = strings.TrimPrefix(path, "file://")
+		path = trimUnbalancedBracket(path)
+		if path == "" {
+			return
+		}
+		resolved, err := resolveInRepo(repo, path, true)
+		if err != nil {
+			// Agents often cite a bare file name ("jev.go:76") or a path
+			// relative to a package directory. Accept it when a tracked file
+			// ends with that path and contains the cited lines.
+			if candidates := suffixMatches(repo, path); len(candidates) > 0 {
+				for _, c := range candidates {
+					if !hasLine {
+						return
+					}
+					if lines, rerr := readFileLines(c); rerr == nil && start >= 1 && end >= start && end <= len(lines) {
+						return
+					}
+				}
+				recordBad(raw)
+				return
+			}
+			if isPlausibleFilePath(path, hasLine) {
+				recordBad(raw)
+			}
+			return
+		}
+		if !hasLine {
+			return
+		}
+		lines, ok := lineCache[resolved]
+		if !ok {
+			var readErr error
+			lines, readErr = readFileLines(resolved)
+			if readErr != nil {
+				recordBad(raw)
+				return
+			}
+			lineCache[resolved] = lines
+		}
+		if start < 1 || end < start || end > len(lines) {
+			recordBad(raw)
+		}
+	}
+
+	text := stripFencedCodeBlocks(answer)
+
+	// Pass 1: handle markdown links [label](target) first so link labels like
+	// [sync.go:42](internal/cli/sync.go#L42) are validated by their target rather
+	// than misread as root-relative paths.
+	text = markdownLinkRE.ReplaceAllStringFunc(text, func(match string) string {
+		m := markdownLinkRE.FindStringSubmatch(match)
+		if len(m) < 3 {
+			return match
+		}
+		target := strings.Trim(strings.TrimSpace(m[2]), "<>")
+		if nonFileURLRE.MatchString(target) {
+			return " "
+		}
+		cleanTarget := strings.TrimPrefix(target, "file://")
+		if am := anchorCiteRE.FindStringSubmatch(cleanTarget); am != nil && am[0] == cleanTarget {
+			start, _ := strconv.Atoi(am[2])
+			end := start
+			if am[3] != "" {
+				end, _ = strconv.Atoi(am[3])
+			}
+			check(cleanTarget, am[1], true, start, end)
+			return " "
+		}
+		if cm := colonCiteRE.FindStringSubmatch(cleanTarget); cm != nil && cm[0] == cleanTarget {
+			start, _ := strconv.Atoi(cm[2])
+			end := start
+			if cm[3] != "" {
+				end, _ = strconv.Atoi(cm[3])
+			}
+			check(cleanTarget, cm[1], true, start, end)
+			return " "
+		}
+		if strings.HasPrefix(target, "file://") || isPlausibleFilePath(cleanTarget, false) {
+			check(cleanTarget, cleanTarget, false, 0, 0)
+			return " "
+		}
+		return " "
+	})
+
+	// Pass 2: remove non-file URLs (http://, https://, etc.) and strip file:// scheme.
+	text = nonFileURLRE.ReplaceAllString(text, " ")
+	text = strings.ReplaceAll(text, "file://", "")
+
+	// Pass 3: path#Lline and path#Lline-Lline / path#Lline-line citations.
+	for _, m := range anchorCiteRE.FindAllStringSubmatch(text, -1) {
+		path := trimUnbalancedBracket(strings.TrimSpace(m[1]))
 		start, _ := strconv.Atoi(m[2])
 		end := start
 		if m[3] != "" {
 			end, _ = strconv.Atoi(m[3])
 		}
-		lines, e := readLines(repo, path)
-		if e != nil || start < 1 || end < start || end > len(lines) {
-			s := strings.TrimSpace(m[0])
-			if !seen[s] {
-				seen[s] = true
-				bad = append(bad, s)
-			}
+		raw := m[0]
+		if path != m[1] {
+			raw = path + strings.TrimPrefix(m[0], m[1])
 		}
+		check(raw, path, true, start, end)
 	}
+
+	// Pass 4: path:line, path:line-line, and path:line:col citations.
+	for _, idx := range colonCiteRE.FindAllStringSubmatchIndex(text, -1) {
+		if idx[0] > 0 && text[idx[0]-1] == ':' {
+			continue
+		}
+		full := text[idx[0]:idx[1]]
+		rawPath := text[idx[2]:idx[3]]
+		path := trimUnbalancedBracket(strings.TrimSpace(rawPath))
+		start, _ := strconv.Atoi(text[idx[4]:idx[5]])
+		end := start
+		if idx[6] >= 0 {
+			end, _ = strconv.Atoi(text[idx[6]:idx[7]])
+		}
+		raw := full
+		if path != rawPath {
+			raw = path + strings.TrimPrefix(full, rawPath)
+		}
+		check(raw, path, true, start, end)
+	}
+
+	// Pass 5: bare backticked repo/absolute file paths without a line anchor.
+	for _, m := range backtickRE.FindAllStringSubmatch(text, -1) {
+		tok := strings.TrimSpace(m[1])
+		if colonCiteRE.MatchString(tok) || anchorCiteRE.MatchString(tok) {
+			continue
+		}
+		check(tok, tok, false, 0, 0)
+	}
+
 	return bad
 }
 func Prompt(fixed string, q agent.Question, r agent.Record) (string, error) {

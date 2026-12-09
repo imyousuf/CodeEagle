@@ -137,12 +137,8 @@ func TestRunWithFixtureProcesses(t *testing.T) {
 	o.Claude = filepath.Join(binDir, "claude")
 	write(o.Claude, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.336 (Claude Code)'; else exit 99; fi\n", 0700)
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-	binary := filepath.Join(binDir, "codeeagle")
-	binaryBody := "#!/bin/sh\necho '{}'\n"
-	write(binary, binaryBody, 0700)
-	index := t.TempDir()
-	config := filepath.Join(index, "config.yaml")
-	write(config, "project: fixture\n", 0600)
+	binary, binaryBody := makeFakeWorkerBinary(t, binDir, nil)
+	index, config := makeShortIndexHome(t)
 	o.Prepared = filepath.Join(t.TempDir(), "manifest.json")
 	if e := WriteJSON(o.Prepared, Prepared{Repo: o.Repo, HEAD: "fixture-head", BinarySHA: Hash([]byte(binaryBody)), Home: index, Config: config, Generation: json.RawMessage("7")}); e != nil {
 		t.Fatal(e)

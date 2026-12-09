@@ -82,6 +82,8 @@ type Manifest struct {
 	RepoHeads    map[string]string `json:"repo_heads"`
 	Jobs         []Job             `json:"jobs"`
 	CacheMode    string            `json:"cache_mode"`
+	DaemonMode   string            `json:"daemon_mode,omitempty"`
+	DaemonSocket string            `json:"daemon_socket,omitempty"`
 }
 
 func Hash(b []byte) string { x := sha256.Sum256(b); return hex.EncodeToString(x[:]) }
@@ -358,9 +360,6 @@ func Run(ctx context.Context, m Manifest, binary string, pool *Pool) ([]Record, 
 		}
 	}
 	m.Options = o
-	if err = WriteJSON(filepath.Join(o.Out, "agent-manifest.json"), m); err != nil {
-		return nil, err
-	}
 	for repo := range m.RepoHeads {
 		cmd := exec.CommandContext(ctx, "git", "grep", "-n", ".")
 		cmd.Dir = repo
@@ -372,12 +371,31 @@ func Run(ctx context.Context, m Manifest, binary string, pool *Pool) ([]Record, 
 			}
 		}
 	}
-	if m.CacheMode == "warm" && strings.Contains(o.Arms, "B-") {
+	if m.CacheMode == "cold-daemon" {
+		m.DaemonMode = "cold"
+	} else if m.CacheMode == "warm" && hasBArm(o.Arms) {
+		daemonHandle, err := StartOrReuseDaemon(ctx, binary, m.Prepared, filepath.Join(o.Out, "daemon.log"), daemonStartTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("warm daemon: %w", err)
+		}
+		defer func() { _ = daemonHandle.Stop() }()
+		m.DaemonSocket = daemonHandle.Socket
+		if daemonHandle.Reused {
+			m.DaemonMode = "reused"
+		} else {
+			m.DaemonMode = "started"
+		}
 		cmd := exec.CommandContext(ctx, filepath.Join(o.Out, "bin", "codeeagle"), "find_symbol", "DetectDefaultBranch")
 		cmd.Dir = o.Repo
 		if b, err := cmd.CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("warm daemon: %w: %s", err, b)
+			return nil, fmt.Errorf("warm daemon verify: %w: %s", err, b)
 		}
+		if err := PingDaemon(ctx, daemonHandle.Socket); err != nil {
+			return nil, fmt.Errorf("warm daemon unresponsive after verify call: %w", err)
+		}
+	}
+	if err = WriteJSON(filepath.Join(o.Out, "agent-manifest.json"), m); err != nil {
+		return nil, err
 	}
 	records := make([]Record, len(m.Jobs))
 	jobs := make(chan int)
@@ -423,6 +441,14 @@ func Run(ctx context.Context, m Manifest, binary string, pool *Pool) ([]Record, 
 	}
 	return records, first
 }
+func hasBArm(arms string) bool {
+	for _, arm := range strings.Split(arms, ",") {
+		if arm == "B-cli" || arm == "B-mcp" {
+			return true
+		}
+	}
+	return false
+}
 func within(root, path string) bool {
 	r, e := filepath.Rel(root, path)
 	return e == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
@@ -438,8 +464,21 @@ func runJob(parent context.Context, m Manifest, j Job, pool *Pool) (Record, erro
 		cmd.Env = append(os.Environ(), "CE_EVAL_HOME="+m.Prepared.Home)
 		runErr = cmd.Run()
 	}
+	isBArm := j.Arm == "B-cli" || j.Arm == "B-mcp"
+	sock := m.DaemonSocket
+	if sock == "" {
+		sock = DaemonSocketPath(m.Prepared)
+	}
+	daemonBefore := false
+	daemonAfter := false
 	if runErr == nil {
+		if isBArm && sock != "" {
+			daemonBefore = PingDaemon(ctx, sock) == nil
+		}
 		out, runErr = pool.Run(ctx, j.Command)
+		if isBArm && sock != "" {
+			daemonAfter = PingDaemon(ctx, sock) == nil
+		}
 	}
 	raw := filepath.Join(m.Options.Out, j.Raw)
 	if err := os.MkdirAll(filepath.Dir(raw), 0700); err != nil {
@@ -474,6 +513,7 @@ func runJob(parent context.Context, m Manifest, j Job, pool *Pool) (Record, erro
 	r.WallDurationMS = out.Duration.Milliseconds()
 	r.Attempts = out.Attempts
 	r.CacheMode = m.CacheMode
+	r.DaemonServed = isBArm && daemonBefore && daemonAfter
 	r.Cost = out.Cost
 	for _, q := range m.Questions {
 		if q.ID == j.QID {
@@ -535,6 +575,7 @@ func Replay(dir string) (Manifest, []Record, error) {
 		r.WallDurationMS = meta.WallDurationMS
 		r.Attempts = meta.Attempts
 		r.CacheMode = meta.CacheMode
+		r.DaemonServed = meta.DaemonServed
 		r.Cost = meta.Cost
 		if meta.Error != "" {
 			r.Error = meta.Error

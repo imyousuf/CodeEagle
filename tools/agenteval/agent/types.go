@@ -117,4 +117,5 @@ type Record struct {
 	Error               string          `json:"error,omitempty"`
 	Attempts            int             `json:"attempts"`
 	CacheMode           string          `json:"cache_mode"`
+	DaemonServed        bool            `json:"daemon_served"`
 }
