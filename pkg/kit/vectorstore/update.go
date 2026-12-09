@@ -219,7 +219,7 @@ func (vs *Store) indexChanges(ctx context.Context, nodes []*graph.Node, progress
 			}
 			entries := make([]ChunkEntry, len(n.chunks))
 			for i, text := range n.chunks {
-				entries[i] = ChunkEntry{NodeID: n.id, ChunkIndex: i, ChunkText: text}
+				entries[i] = ChunkEntry{NodeID: n.id, ChunkIndex: i, ChunkText: text, FilePath: current.FilePath, TextHash: n.hash}
 			}
 			if writer, ok := vs.p.(NodeReplacer); ok {
 				err = writer.ReplaceNode(n.id, entries, n.hash)
@@ -237,6 +237,7 @@ func (vs *Store) indexChanges(ctx context.Context, nodes []*graph.Node, progress
 				return fmt.Errorf("publish node %s: %w", n.id, err)
 			}
 			for _, key := range oldKeys {
+				delete(vs.chunkMeta, key)
 				if vs.idx.Delete(key) {
 					vs.deleted++
 				}
@@ -246,6 +247,7 @@ func (vs *Store) indexChanges(ctx context.Context, nodes []*graph.Node, progress
 				vs.deleted = 0
 			}
 			for i, v := range n.vectors {
+				vs.chunkMeta[chunkKey(n.id, i)] = ChunkMetadata{FilePath: current.FilePath, TextHash: n.hash}
 				vs.addLocked(chunkKey(n.id, i), v)
 			}
 			vs.dirty = true
@@ -294,6 +296,7 @@ func (vs *Store) indexChanges(ctx context.Context, nodes []*graph.Node, progress
 					return indexed, err
 				}
 			}
+			vs.cacheRevision++
 		}
 		vs.mu.Unlock()
 		for i, r := range batch {

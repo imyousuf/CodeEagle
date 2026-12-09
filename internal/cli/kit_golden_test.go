@@ -480,6 +480,9 @@ func dumpKitVectors(t *testing.T, dbPath string) string {
 	t.Helper()
 	var b strings.Builder
 	readKitBadger(t, dbPath, func(key string, val []byte) {
+		if strings.HasPrefix(key, "cm\x00") {
+			return
+		}
 		var v any = string(val)
 		if strings.HasPrefix(key, "meta:") || strings.HasPrefix(key, "chunk:") {
 			var m map[string]any

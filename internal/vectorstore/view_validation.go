@@ -2,6 +2,7 @@ package vectorstore
 
 import (
 	"context"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	kitvectorstore "github.com/imyousuf/CodeEagle/pkg/kit/vectorstore"
 	"hash/fnv"
@@ -16,6 +17,9 @@ type VectorStore struct {
 	validationMu   sync.RWMutex
 	persistence    *BadgerPersistence
 	detachedHashes map[string]string
+	segmentsMu     sync.Mutex
+	segments       map[segmentKey]segmentValue
+	graphSource    graph.Store
 }
 
 func (vs *VectorStore) Available() bool { return vs != nil && vs.Store.Available() }
@@ -53,6 +57,11 @@ func (vs *VectorStore) Detach() error {
 	defer vs.validationMu.Unlock()
 	if vs.persistence == nil {
 		return nil
+	}
+	if graph, ok := vs.graphSource.(*embedded.BranchStore); ok {
+		if err := graph.Snapshot(context.Background(), func(ctx context.Context) error { _, _, _, err := vs.layerSegments(ctx, graph); return err }); err != nil {
+			return err
+		}
 	}
 	hashes, err := vs.persistence.TextHashes()
 	if err != nil {

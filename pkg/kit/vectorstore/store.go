@@ -42,6 +42,9 @@ type ChunkEntry struct {
 	NodeID     string `json:"node_id"`
 	ChunkIndex int    `json:"chunk_index"`
 	ChunkText  string `json:"chunk_text"`
+	// Persisted separately by metadata-aware backends; legacy JSON stays intact.
+	FilePath string `json:"-"`
+	TextHash string `json:"-"`
 }
 
 // SearchResult represents a single vector search result. It is search.Hit,
@@ -72,10 +75,14 @@ type Store struct {
 	detachedKeys []string
 	// deleted counts the vectors removed from the graph since it was loaded
 	// or rebuilt; a graph with deletions is rebuilt before it is saved.
-	deleted   int
-	dirty     bool
-	epoch     uint64
-	revisions map[string]uint64
+	deleted        int
+	dirty          bool
+	epoch          uint64
+	revisions      map[string]uint64
+	chunkMeta      map[string]ChunkMetadata
+	cacheRevision  uint64
+	metadataCursor string
+	layerFill      chan struct{}
 }
 
 // options is the caller's policy.
@@ -168,6 +175,8 @@ func New(graphDB graph.Store, embedder embedding.Provider, p Persistence, opts .
 		embedder:  embedder,
 		opts:      o,
 		revisions: make(map[string]uint64),
+		chunkMeta: make(map[string]ChunkMetadata),
+		layerFill: make(chan struct{}, 1),
 	}
 }
 
@@ -635,6 +644,7 @@ func (vs *Store) Rebuild(ctx context.Context) error {
 		return err
 	}
 	err := vs.p.Clear()
+	vs.chunkMeta = map[string]ChunkMetadata{}
 	vs.mu.Unlock()
 	if err != nil {
 		return err
@@ -748,6 +758,12 @@ func (vs *Store) Load() (bool, error) {
 		return false, fmt.Errorf("import vec.idx: %w", err)
 	}
 	vs.idx = g
+	if p, ok := vs.p.(MetadataPersistence); ok {
+		vs.chunkMeta = map[string]ChunkMetadata{}
+		if err := p.EachChunkMetadata(func(key string, m ChunkMetadata) { vs.chunkMeta[key] = m }); err != nil {
+			return false, err
+		}
+	}
 	vs.epoch++
 	vs.dirty = false
 
@@ -964,6 +980,7 @@ func (vs *Store) removeNodeVectors(nodeID string) {
 		return
 	}
 	for _, key := range keys {
+		delete(vs.chunkMeta, key)
 		if vs.idx.Delete(key) {
 			vs.deleted++
 		}

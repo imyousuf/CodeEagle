@@ -30,3 +30,22 @@ func TestLayerProtocolFieldsAreOptional(t *testing.T) {
 		t.Fatalf("old decoder %+v %v", old, err)
 	}
 }
+
+func TestVectorExhaustionFieldIsOptional(t *testing.T) {
+	type oldResponse struct {
+		Version           int `json:"version"`
+		PendingEmbeddings int `json:"pending_embeddings"`
+	}
+	encoded, err := json.Marshal(Response{Version: Version, PendingEmbeddings: 2, VectorSearchExhausted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old oldResponse
+	if err := json.Unmarshal(encoded, &old); err != nil || old.Version != Version || old.PendingEmbeddings != 2 {
+		t.Fatalf("old client %+v %v", old, err)
+	}
+	var current Response
+	if err := json.Unmarshal([]byte(`{"version":1,"pending_embeddings":3}`), &current); err != nil || current.VectorSearchExhausted || current.PendingEmbeddings != 3 {
+		t.Fatalf("old daemon %+v %v", current, err)
+	}
+}

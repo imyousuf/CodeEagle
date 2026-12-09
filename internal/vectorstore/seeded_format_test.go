@@ -149,7 +149,7 @@ func TestOpensAnIndexSeededInTodaysFormat(t *testing.T) {
 			after := rawMap(t, p.db)
 			var keys []string
 			for k := range after {
-				if strings.HasPrefix(k, "emb\x00") {
+				if strings.HasPrefix(k, "emb\x00") || strings.HasPrefix(k, "cm\x00") {
 					continue
 				} // additive cache is pinned by the extended format golden
 				keys = append(keys, k)

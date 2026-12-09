@@ -61,7 +61,7 @@ func open(graphDB graph.Store, embedder embedding.Provider, branch, idxPath, dbP
 	if readOnly {
 		opts = append(opts, kitvectorstore.WithReadOnly())
 	}
-	return &VectorStore{Store: kitvectorstore.New(graphDB, embedder, p, opts...), persistence: p}, nil
+	return &VectorStore{Store: kitvectorstore.New(graphDB, embedder, p, opts...), persistence: p, graphSource: graphDB}, nil
 }
 
 // ReadNamespace resolves branch/worktree vectors against the fully materialized

@@ -12,6 +12,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/relations"
 	"github.com/imyousuf/CodeEagle/internal/search"
+	"github.com/imyousuf/CodeEagle/internal/vectorstore"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -164,43 +165,9 @@ func (v ownerVectorView) VectorMatches(ctx context.Context, node *graph.Node) (b
 }
 
 func (v ownerVectorView) Search(ctx context.Context, query string, limit int) ([]search.Hit, error) {
-	hits, err := v.VectorSearcher.Search(ctx, query, limit)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]search.Hit, 0, len(hits))
-	for _, hit := range hits {
-		if hit.Node == nil {
-			continue
-		}
-		node, err := v.graph.GetNode(ctx, hit.Node.ID)
-		if err != nil {
-			continue
-		}
-		if scoped, ok := v.graph.(*embedded.BranchStore); ok {
-			layered, err := scoped.HasLayers(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if layered {
-				masked, err := scoped.LayerOwnsPath(ctx, node.FilePath)
-				if err != nil {
-					return nil, err
-				}
-				if masked {
-					continue
-				}
-				valid, err := v.VectorMatches(ctx, node)
-				if err != nil {
-					return nil, err
-				}
-				if !valid {
-					continue
-				}
-			}
-		}
-		hit.Node = node
-		out = append(out, hit)
-	}
-	return out, nil
+	return vectorstore.SearchView(ctx, v.VectorSearcher, v.graph, query, limit)
+}
+
+func (v ownerVectorView) SearchInView(ctx context.Context, g graph.Store, q string, k int) ([]search.Hit, error) {
+	return vectorstore.SearchView(ctx, v.VectorSearcher, g, q, k)
 }

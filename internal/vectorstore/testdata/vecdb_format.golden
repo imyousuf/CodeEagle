@@ -15,6 +15,21 @@ chunk:big:8	{"node_id":"big","chunk_index":8,"chunk_text":"ion 96. The retention
 chunk:big:9	{"node_id":"big","chunk_index":9,"chunk_text":"n 108. The retention job keeps 138 days of history and compacts the rest; it runs at 12:00 UTC.\n\nSection 109. The retention job keeps 139 days of history and compacts the rest; it runs at 13:00 UTC.\n\nSection 110. The retention job keeps 140 days of history and compacts the rest; it runs at 14:00 UTC.\n\nSection 111. The retention job keeps 141 days of history and compacts the rest; it runs at 15:00 UTC.\n\nSection 112. The retention job keeps 142 days of history and compacts the rest; it runs at 16:00 UTC.\n\nSection 113. The retention job keeps 143 days of history and compacts the rest; it runs at 17:00 UTC.\n\nSection 114. The retention job keeps 144 days of history and compacts the rest; it runs at 18:00 UTC.\n\nSection 115. The retention job keeps 145 days of history and compacts the rest; it runs at 19:00 UTC.\n\nSection 116. The retention job keeps 146 days of history and compacts the rest; it runs at 20:00 UTC.\n\nSection 117. The retention job keeps 147 days of history and compacts the rest; it runs at 21:00 UTC.\n\nSection 118. The retention job keeps 148 days of history and compacts the rest; it runs at 22:00 UTC.\n\nSection 119. The retention job keeps 149 days of history and compacts the rest; it runs at 23:00 UTC.\n\nSection 120. The retention job keeps 150 days of history and compacts the rest; it runs at 00:00 UTC.\n\nSection 121. The retention job keeps 151 days of history and compacts the rest; it runs at 01:00 UTC.\n\n"}
 chunk:esc:0	{"node_id":"esc","chunk_index":0,"chunk_text":"Render\nPackage: tmpl\nFile: tmpl/render.go\nQualified: tmpl.Render[T]\nRole: renderer \u0026 \u003chelper\u003e\nRender escapes \u003cb\u003ebold\u003c/b\u003e \u0026 \"quotes\" — café, 日本語, ✓.\nfunc Render[T any](w io.Writer, v T) error"}
 chunk:topic:0	{"node_id":"topic","chunk_index":0,"chunk_text":"retry policy\nAlso worded as: backoff,jitter"}
+"cm\x00big\x000"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x001"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x0010"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x0011"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x0012"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x002"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x003"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x004"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x005"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x006"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x007"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x008"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00big\x009"	{"file_path":"docs/retention.md","text_hash":"fba4f3a71a60ab55"}
+"cm\x00esc\x000"	{"file_path":"tmpl/render.go","text_hash":"d3aeeecc4072202f"}
+"cm\x00topic\x000"	{"file_path":"","text_hash":"8b34ecaf140f087d"}
 "emb\x00[\"fake\",\"fake-embed-v1\",\"\"]\x008\x001cc3fceb5a03cf009088a39d5d1d62ed7364e9be1a22e1a9e0f3630f98ec30cb"	[-0.4945067,0.23876916,-0.42481518,-0.026664576,0.3005825,-0.36421388,0.5423817,0.00969621]
 "emb\x00[\"fake\",\"fake-embed-v1\",\"\"]\x008\x001fe7ff8feba74489f9e3f1dda13f437c014d1d1426f1a93057f81d77801a54ec"	[-0.29020238,0.14090753,-0.31536445,0.1903929,-0.40091544,-0.769959,-0.005871147,-0.08135732]
 "emb\x00[\"fake\",\"fake-embed-v1\",\"\"]\x008\x002f63121be33fc625767c4034b46e0993087deed5d75a6789e49ee4033ae856cc"	[-0.51225287,-0.3310021,0.3310021,-0.04802371,0.3310021,-0.23288916,0.45854896,0.37696028]

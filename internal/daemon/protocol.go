@@ -22,6 +22,7 @@ type Request struct {
 	Payload      json.RawMessage `json:"payload,omitempty"`
 }
 type Response struct {
+	VectorSearchExhausted      bool            `json:"vector_search_exhausted,omitempty"`
 	StaleSummaries             int             `json:"stale_summaries,omitempty"`
 	SummaryStalenessP95Seconds float64         `json:"summary_staleness_p95_seconds,omitempty"`
 	Version                    int             `json:"version"`

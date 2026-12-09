@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 	"strings"
 )
 
@@ -16,6 +18,9 @@ import (
 // Chunks do not persist their embedding model identity, so all model variants
 // of a live text are conservatively rooted. Publications cannot race marking.
 func (b *BadgerPersistence) SweepEmbeddingCache(ctx context.Context, cursor []byte, limit int) ([]byte, int, error) {
+	return b.sweepEmbeddingCache(ctx, cursor, limit, nil)
+}
+func (b *BadgerPersistence) sweepEmbeddingCache(ctx context.Context, cursor []byte, limit int, roots map[string]bool) ([]byte, int, error) {
 	if limit <= 0 {
 		return cursor, 0, nil
 	}
@@ -23,6 +28,9 @@ func (b *BadgerPersistence) SweepEmbeddingCache(ctx context.Context, cursor []by
 	b.gcMu.Lock()
 	defer b.gcMu.Unlock()
 	live := map[string]bool{}
+	for hash := range roots {
+		live[hash] = true
+	}
 	var keys [][]byte
 	var next []byte
 	err := b.db.View(func(txn *badger.Txn) error {
@@ -82,5 +90,28 @@ func (s *VectorStore) SweepEmbeddingCache(ctx context.Context, cursor []byte, li
 	if s.persistence == nil {
 		return nil, 0, nil
 	}
-	return s.persistence.SweepEmbeddingCache(ctx, cursor, limit)
+	roots := map[string]bool{}
+	if graph, ok := s.graphSource.(*embedded.BranchStore); ok {
+		err := graph.Snapshot(ctx, func(snapshot context.Context) error {
+			backend := graph.LayerStorage()
+			manifests, err := layers.NewStore(backend).Manifests(snapshot)
+			if err != nil {
+				return err
+			}
+			for _, m := range manifests {
+				index, err := layers.BuildIndex(snapshot, backend.Cache(), m)
+				if err != nil {
+					return err
+				}
+				for _, h := range s.EmbeddingHashes(index.Nodes()) {
+					roots[h] = true
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return cursor, 0, err
+		}
+	}
+	return s.persistence.sweepEmbeddingCache(ctx, cursor, limit, roots)
 }

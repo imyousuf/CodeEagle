@@ -112,39 +112,5 @@ type maskedVectors struct {
 }
 
 func (v maskedVectors) Search(ctx context.Context, q string, k int) ([]Hit, error) {
-	hits, err := v.VectorSearcher.Search(ctx, q, k)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Hit, 0, len(hits))
-	for _, h := range hits {
-		if h.Node == nil {
-			continue
-		}
-		n, err := v.store.GetNode(ctx, h.Node.ID)
-		if err != nil {
-			continue
-		}
-		masked, err := v.store.LayerOwnsPath(ctx, n.FilePath)
-		if err != nil {
-			return nil, err
-		}
-		if masked || vectorstore.EmbeddableText(h.Node) != vectorstore.EmbeddableText(n) {
-			continue
-		}
-		if validator, ok := v.VectorSearcher.(interface {
-			VectorMatches(context.Context, *graph.Node) (bool, error)
-		}); ok {
-			current, err := validator.VectorMatches(ctx, n)
-			if err != nil {
-				return nil, err
-			}
-			if !current {
-				continue
-			}
-		}
-		h.Node = n
-		out = append(out, h)
-	}
-	return out, nil
+	return vectorstore.SearchView(ctx, v.VectorSearcher, v.store, q, k)
 }

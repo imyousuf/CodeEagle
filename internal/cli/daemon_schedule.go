@@ -187,6 +187,7 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		}
 	}
 	err = s.Snapshot(ctx, func(snapshot context.Context) error {
+		snapshot, vectorReport := vectorstore.WithSearchReport(snapshot)
 		if o.postings != nil {
 			snapshot = kitsearch.WithCandidates(snapshot, o.postings.Candidates)
 		}
@@ -224,6 +225,22 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			return e
 		}
 		response.PendingEmbeddings = job.PendingEmbeddings
+		if o.vectors != nil {
+			pending, err := o.vectors.PendingIDsInView(snapshot, s)
+			if err != nil {
+				return err
+			}
+			layerMisses, exhausted := vectorReport.Counts()
+			ids := map[string]bool{}
+			for _, id := range job.PendingIDs {
+				ids[id] = true
+			}
+			for _, id := range pending {
+				ids[id] = true
+			}
+			response.PendingEmbeddings = max(response.PendingEmbeddings, len(ids), layerMisses)
+			response.VectorSearchExhausted = exhausted
+		}
 		response.BackgroundFailures = job.BackgroundFailures
 		response.BackgroundError = job.BackgroundError
 		response.BackgroundRetryAt = job.BackgroundRetryAt

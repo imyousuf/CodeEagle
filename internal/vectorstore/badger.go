@@ -21,7 +21,8 @@ const (
 	prefixMeta  = "meta:"  // meta:<branch> → VectorIndexMeta JSON
 	// prefixText records, per node, a hash of the text its vectors were made
 	// from, so a node whose text changed is embedded again.
-	prefixText = "text:" // text:<nodeID> → hash of the embedded text
+	prefixText      = "text:" // text:<nodeID> → hash of the embedded text
+	prefixChunkMeta = "cm\x00"
 )
 
 // BadgerPersistence keeps a vector index's chunks, text hashes and metadata
@@ -90,7 +91,10 @@ func (b *BadgerPersistence) PutChunk(key string, entry ChunkEntry) error {
 		return err
 	}
 	return b.db.Update(func(txn *badger.Txn) error {
-		return txn.Set([]byte(prefixChunk+key), data)
+		if err := txn.Set([]byte(prefixChunk+key), data); err != nil {
+			return err
+		}
+		return putChunkMetadata(txn, key, entry)
 	})
 }
 
@@ -131,11 +135,7 @@ func (b *BadgerPersistence) EachChunkKey(fn func(key string)) error {
 
 // DeleteNode removes a node's chunks and its text hash.
 func (b *BadgerPersistence) DeleteNode(nodeID string) error {
-	b.gcMu.Lock()
-	defer b.gcMu.Unlock()
-	b.deleteByPrefix([]byte(prefixChunk + nodeID + ":"))
-	_ = b.db.Update(func(txn *badger.Txn) error { return txn.Delete([]byte(prefixText + nodeID)) })
-	return nil
+	return b.ReplaceNode(nodeID, nil, "")
 }
 
 // PutTextHashes records the text each node's vectors were made from.
@@ -202,6 +202,9 @@ func (b *BadgerPersistence) ReplaceNode(id string, chunks []ChunkEntry, hash str
 			if err := txn.Delete(key); err != nil {
 				return err
 			}
+			if err := txn.Delete(metadataKey(strings.TrimPrefix(string(key), prefixChunk))); err != nil {
+				return err
+			}
 		}
 		for _, chunk := range chunks {
 			data, err := json.Marshal(chunk)
@@ -212,6 +215,12 @@ func (b *BadgerPersistence) ReplaceNode(id string, chunks []ChunkEntry, hash str
 			if err := txn.Set([]byte(key), data); err != nil {
 				return err
 			}
+			if err := putChunkMetadata(txn, strings.TrimPrefix(key, prefixChunk), chunk); err != nil {
+				return err
+			}
+		}
+		if hash == "" {
+			return txn.Delete([]byte(prefixText + id))
 		}
 		return txn.Set([]byte(prefixText+id), []byte(hash))
 	})
@@ -269,6 +278,7 @@ func (b *BadgerPersistence) Clear() error {
 	defer b.gcMu.Unlock()
 	b.deleteByPrefix([]byte(prefixChunk))
 	b.deleteByPrefix([]byte(prefixText))
+	b.deleteByPrefix([]byte(prefixChunkMeta))
 	return nil
 }
 

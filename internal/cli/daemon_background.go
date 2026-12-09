@@ -7,6 +7,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/docs"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/linker"
 	"github.com/imyousuf/CodeEagle/internal/queue"
@@ -53,6 +54,11 @@ func (o *daemonOwner) runBackgroundCorpus(ctx context.Context, job daemon.JobSta
 	}
 	if work.Scope != "" {
 		ctx = context.WithValue(ctx, layerBranchKey{}, work.Scope)
+		// A worktree code job includes its dirty layer. An explicitly selected
+		// different branch keeps its committed-only view.
+		if id, e := gitutil.ResolveIdentity(work.Root); e == nil && id.CommittedScope() == work.Scope {
+			ctx = context.WithValue(ctx, layerBranchKey{}, "")
+		}
 	}
 	ctx = context.WithValue(ctx, daemonOwnerKey{}, o)
 	if work.Meetings {
@@ -68,9 +74,29 @@ func (o *daemonOwner) runBackgroundCorpus(ctx context.Context, job daemon.JobSta
 	if err != nil {
 		return result, err
 	}
+	if o.vectors != nil {
+		if _, e := o.vectors.BackfillMetadata(ctx, 256); e != nil {
+			return result, e
+		}
+		active, e := store.HasLayers(ctx)
+		if e != nil {
+			return result, e
+		}
+		if active {
+			result.PendingIDs, e = o.vectors.FillViewCache(ctx, store, cfg.Vector.BackfillLimit)
+			if e != nil {
+				return result, e
+			}
+			if len(result.PendingIDs) > 0 {
+				result.Continuation = job.Background
+				result.RetryAt = time.Now().Add(300 * time.Millisecond)
+			}
+		}
+	}
 	if !defaultModelScope(repoPaths(cfg), branch) {
 		return result, nil
 	}
+	store = store.PhysicalView(branch, []string{branch, embedded.MeetingScope, embedded.RelationScope})
 	if work.SummariesOnly {
 		continued, e := o.summaryContinuation(ctx, cfg, store, work)
 		continued.PendingIDs = job.PendingIDs
@@ -84,7 +110,9 @@ func (o *daemonOwner) runBackgroundCorpus(ctx context.Context, job daemon.JobSta
 		return result, err
 	}
 	if o.vectors != nil {
-		result.PendingIDs, err = syncBackgroundVectors(ctx, o.vectors, cfg, vectorGraphView(store), work)
+		var pending []string
+		pending, err = syncBackgroundVectors(ctx, o.vectors, cfg, vectorGraphView(store), work)
+		result.PendingIDs = append(result.PendingIDs, pending...)
 		if err != nil {
 			return result, err
 		}
@@ -118,6 +146,12 @@ func (o *daemonOwner) runBackgroundCorpus(ctx context.Context, job daemon.JobSta
 	}
 	result.RetryAt = summaryResult.RetryAt
 	result.Continuation = summaryResult.Continuation
+	if len(result.PendingIDs) > 0 {
+		result.RetryAt = time.Now().Add(300 * time.Millisecond)
+		work.Full = false
+		work.SummariesOnly = false
+		result.Continuation, _ = json.Marshal(work)
+	}
 	return result, ctx.Err()
 }
 
