@@ -29,6 +29,23 @@ func TestQueryLineFormat(t *testing.T) {
 	}
 }
 
+func TestCallSitesUsePositionsAndMergeDispatch(t *testing.T) {
+	var hits []search.SymbolHit
+	for _, target := range []string{"a", "b", "c"} {
+		hits = append(hits, search.SymbolHit{ID: "caller", Name: "Run", FilePath: "run.go", Line: 10, Lines: []int{21, 24}, TargetID: target, Resolved: true, Confidence: "dispatch"})
+	}
+	a := Answer{Method: "callers", Queries: []Query{{Name: "M", Result: &search.SymbolResult{Results: hits}}}}
+	got := render(t, a, Opts{Tests: TestsShow})
+	for _, line := range []string{"run.go:21  Run -> 3 impls", "run.go:24  Run -> 3 impls"} {
+		if strings.Count(got, line) != 1 {
+			t.Fatalf("missing unique call site %q:\n%s", line, got)
+		}
+	}
+	if strings.Contains(got, "run.go:10") || !strings.Contains(got, "2 sites") {
+		t.Fatalf("declaration position or duplicate site count:\n%s", got)
+	}
+}
+
 func TestFindSymbolAndMultiNameGoldens(t *testing.T) {
 	find := Answer{Method: "find_symbol", Queries: []Query{{
 		Name: "Run",

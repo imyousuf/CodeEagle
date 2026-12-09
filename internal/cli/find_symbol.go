@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/imyousuf/CodeEagle/internal/answer"
+	"github.com/imyousuf/CodeEagle/internal/cli/timings"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
@@ -39,6 +40,12 @@ list, are answered in one call.
 --ids prints node IDs. --budget and --limit expand a truncated answer.`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var timer *timings.QueryRecorder
+			if timings.Enabled(verbose) {
+				timer = timings.NewSymbol()
+				defer func() { fmt.Fprintf(cmd.ErrOrStderr(), "symbols client %s %s\n", method, timer.Finish().Line()) }()
+			}
+			timer.Start("prepare")
 			names := answer.SplitNames(args)
 			if len(names) == 0 {
 				return fmt.Errorf("name is required")
@@ -47,15 +54,20 @@ list, are answered in one call.
 			if err != nil {
 				return err
 			}
+			timer.Start("acquire")
 			store := symbolReader(cfg)
 			defer store.Close()
 			ctx := daemon.WithFresh(cmd.Context(), fresh)
+			// The client resolve phase includes RPC/owner acquisition; the
+			// daemon's phase line separates its prepare/acquire/resolve work.
+			timer.Start("resolve")
 			// One name and --json is the historical encoder call, unchanged.
 			if asJSON && len(names) == 1 {
 				result, err := search.Symbols(ctx, store, search.SymbolRequest{Method: method, Name: names[0], Limit: limit})
 				if err != nil {
 					return err
 				}
+				timer.Start("render")
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 			}
 			var queries []answer.Query
@@ -77,6 +89,7 @@ list, are answered in one call.
 				queries = append(queries, q)
 			}
 			a := answer.Answer{Method: method, Queries: queries}
+			timer.Start("render")
 			if asJSON {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(a.JSONResult())
 			}

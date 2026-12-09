@@ -604,18 +604,19 @@ func (idx *Indexer) Start(ctx context.Context) error {
 		}
 	}
 
-	if idx.verbose {
-		elapsed := time.Since(indexStart)
-		stats := idx.Stats()
-		idx.log("Initial indexing complete: %d files, %d nodes, %d edges in %s",
-			stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal, elapsed)
-	}
-
 	// Run post-index hook (e.g., cross-service linker).
 	if idx.postIndexHook != nil {
 		if err := idx.postIndexHook(ctx); err != nil {
 			idx.log("Warning: post-index hook failed: %v", err)
 		}
+	}
+	// Completion listeners may cancel the watch. Publish this event only
+	// after the post-index hook has linked files and queued deferred work.
+	if idx.verbose {
+		elapsed := time.Since(indexStart)
+		stats := idx.Stats()
+		idx.log("Initial indexing complete: %d files, %d nodes, %d edges in %s",
+			stats.FilesIndexed, stats.NodesTotal, stats.EdgesTotal, elapsed)
 	}
 
 	// Start file watcher.

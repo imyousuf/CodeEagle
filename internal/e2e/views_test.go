@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/cli"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
@@ -21,6 +22,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/indexer"
 	"github.com/imyousuf/CodeEagle/internal/parser"
 	"github.com/imyousuf/CodeEagle/internal/parser/golang"
+	"github.com/imyousuf/CodeEagle/internal/parser/manifest"
 	"github.com/imyousuf/CodeEagle/internal/parser/markdown"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/testutil/synthrepo"
@@ -90,6 +92,7 @@ func (f *fixture) sync(t *testing.T, dir string, allowErrors ...bool) indexer.In
 	registry := parser.NewRegistry()
 	registry.Register(golang.NewParser())
 	registry.Register(markdown.NewParser())
+	registry.Register(manifest.NewParser())
 	nonGit := map[string]bool{}
 	if !indexer.IsGitRepo(dir) {
 		nonGit[dir] = true
@@ -546,6 +549,78 @@ func TestChangedViews(t *testing.T) {
 
 // Cross-file assertions exercise the shared read-time resolver.
 func TestChangedViewCalls(t *testing.T) { testChangedViews(t, true) }
+
+func TestCrossPackageCallersAcrossViews(t *testing.T) {
+	for _, mode := range []string{"branch", "attached", "detached", "dirty"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			for _, dir := range []string{"relapi", "relclient"} {
+				if err := os.MkdirAll(filepath.Join(f.repo.Dir, dir), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(t, f.repo.Dir, "relapi/api.go", "package relapi\nfunc Target() {}\n")
+			write(t, f.repo.Dir, "relclient/caller.go", "package client\nimport \"example.com/synth/relapi\"\nfunc RelCaller(){\n relapi.Target()\n}\n")
+			git(t, f.repo.Dir, "add", "-A")
+			git(t, f.repo.Dir, "commit", "-qm", "cross-package fixture")
+			f.sync(t, f.repo.Dir)
+			git(t, f.repo.Dir, "branch", "feature")
+			dir := f.repo.Dir
+			if mode == "branch" {
+				git(t, dir, "checkout", "-q", "feature")
+			} else {
+				var err error
+				dir, err = f.repo.Worktree(context.Background(), "cross-callers", "feature", mode == "detached")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(t, dir, "relclient/caller.go", "package client\nimport \"example.com/synth/relapi\"\nfunc BranchCaller(){\n relapi.Target()\n relapi.Target()\n}\n")
+			if mode != "dirty" {
+				git(t, dir, "add", "-A")
+				git(t, dir, "commit", "-qm", "add branch cross-package call")
+			}
+			f.sync(t, dir)
+			branch, reads := gitutil.BuildReadBranches([]string{dir})
+			identity, err := gitutil.ResolveIdentity(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reads = append([]string{identity.DirtyScope()}, reads...)
+			s, err := embedded.NewBranchStore(f.db, branch, reads)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			result, err := search.Symbols(context.Background(), s, search.SymbolRequest{Method: "callers", Name: "relapi.Target", Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved := 0
+			for _, hit := range result.Results {
+				if !hit.Resolved {
+					continue
+				}
+				resolved++
+				if hit.Name != "BranchCaller" || !reflect.DeepEqual(hit.Lines, []int{4, 5}) {
+					t.Fatalf("%s callers: %+v", mode, result)
+				}
+			}
+			if resolved != 1 {
+				t.Fatalf("missing cross-package caller in %s: %+v", mode, result)
+			}
+			refs, err := search.Symbols(context.Background(), s, search.SymbolRequest{Method: "refs", Name: "relapi.Target", Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, hit := range refs.Results {
+				if hit.Line == 1 || hit.Type == graph.NodePackage {
+					t.Fatalf("package clause reported as reference: %+v", hit)
+				}
+			}
+		})
+	}
+}
 func testChangedViews(t *testing.T, checkCalls bool) {
 	for _, mode := range []string{"branch", "attached", "detached", "dirty"} {
 		for _, op := range []string{"functions", "files", "drop_call"} {
@@ -598,6 +673,85 @@ func TestDetachedIdentitySurvivesRepeatedSync(t *testing.T) {
 		f.assertView(t, dir, baseline, true)
 	}
 	f.assertView(t, f.repo.Dir, baseline, true)
+}
+
+func TestUnchangedWorktreeCallersTiming(t *testing.T) {
+	f := newFixture(t)
+	for i := 0; i < 64; i++ {
+		var body strings.Builder
+		body.WriteString("package view\n")
+		for j := 0; j < 8; j++ {
+			fmt.Fprintf(&body, "func Extra%d_%d() int { return ViewKept() }\n", i, j)
+		}
+		write(t, f.repo.Dir, fmt.Sprintf("extra%d.go", i), body.String())
+	}
+	git(t, f.repo.Dir, "add", "-A")
+	git(t, f.repo.Dir, "commit", "-qm", "large unchanged view")
+	f.sync(t, f.repo.Dir)
+	// Use the same parser/configuration for main and worktree acquisition;
+	// the first CLI invocation may migrate the fixture's smaller registry.
+	f.command(t, f.repo.Dir, "find_symbol", "ViewKept")
+	branch, reads := gitutil.BuildReadBranches([]string{f.repo.Dir})
+	callers := func(view *embedded.BranchStore) time.Duration {
+		start := time.Now()
+		r, err := search.Symbols(context.Background(), view, search.SymbolRequest{Method: "callers", Name: "ViewKept", Limit: 200})
+		if err != nil || len(r.Results) != 200 {
+			t.Fatalf("callers: %v %v", r, err)
+		}
+		return time.Since(start)
+	}
+	var deltas, warmTimes []time.Duration
+	for i := 0; i < 3; i++ {
+		dir, err := f.repo.Worktree(context.Background(), fmt.Sprintf("cold%d", i), "main", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		f.command(t, dir, "find_symbol", "ViewKept")
+		acquisition := time.Since(start)
+		s, err := embedded.NewReadOnlyBranchStore(f.db, branch, reads)
+		if err != nil {
+			t.Fatal(err)
+		}
+		callers(s)
+		warm := callers(s)
+		b, rs := gitutil.BuildReadBranches([]string{dir})
+		id, err := gitutil.ResolveIdentity(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := s.View(b, append([]string{id.DirtyScope()}, rs...))
+		start = time.Now()
+		if _, err := search.Symbols(context.Background(), view, search.SymbolRequest{Method: "find_symbol", Name: "ViewKept"}); err != nil {
+			t.Fatal(err)
+		}
+		load := time.Since(start)
+		if err := view.Snapshot(context.Background(), func(ctx context.Context) error {
+			materialized, err := view.MaterializedReadView(ctx)
+			if err == nil && !reflect.DeepEqual(materialized.ReadBranches(), s.ReadBranches()) {
+				t.Errorf("unchanged worktree retained overlay scopes: %v vs main %v", materialized.ReadBranches(), s.ReadBranches())
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cold := callers(view)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("worktree=%d acquisition=%s view_load=%s warm_main=%s post_acquisition_callers=%s", i, acquisition, load, warm, cold)
+		deltas = append(deltas, cold-warm)
+		warmTimes = append(warmTimes, warm)
+	}
+	// Independent fresh views, not repeated warm branch calls. Compare medians
+	// so a single GC/scheduler pause cannot fail the timing assertion. Allow
+	// 10% plus 25ms for timing noise (including race instrumentation).
+	sort.Slice(deltas, func(i, j int) bool { return deltas[i] < deltas[j] })
+	sort.Slice(warmTimes, func(i, j int) bool { return warmTimes[i] < warmTimes[j] })
+	margin := 25*time.Millisecond + warmTimes[1]/10
+	if deltas[1] > margin {
+		t.Fatalf("median post-acquisition callers overhead %s exceeds margin %s", deltas[1], margin)
+	}
 }
 
 func TestMainDeletionPreservesBranchSymbolAndCall(t *testing.T) {

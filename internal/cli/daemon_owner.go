@@ -153,15 +153,18 @@ func (o *daemonOwner) handleOperation(ctx context.Context, r daemon.Request) (da
 	if err != nil {
 		return result, err
 	}
-	branch, _, err := layerReadScopes(ctx, repoPaths(cfg))
+	store, branch, err := layerReadView(ctx, o.graph, repoPaths(cfg))
 	if err != nil {
 		return result, err
 	}
-	result.View = branch
-	store, _, err := layerReadView(ctx, o.graph, repoPaths(cfg))
-	if err != nil {
-		return result, err
-	}
+	return o.handlePreparedOperation(ctx, r, cfg, store, branch)
+}
+
+// Scheduling already validated the config and acquired the view. Reuse that
+// view inside the request snapshot instead of repeating Git discovery.
+func (o *daemonOwner) handlePreparedOperation(ctx context.Context, r daemon.Request, cfg *config.Config, store *embedded.BranchStore, branch string) (daemon.Response, error) {
+	result := daemon.Response{Version: daemon.Version, View: branch}
+	var err error
 	ctx = context.WithValue(ctx, daemonOwnerKey{}, o)
 	switch r.Operation {
 	case "summarize":

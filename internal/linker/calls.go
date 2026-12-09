@@ -15,6 +15,39 @@ import (
 // looks up those names across all functions in the same package and creates
 // Calls edges for matches.
 func (l *Linker) linkCalls(ctx context.Context) (int, error) {
+	goNodes, err := l.store.QueryNodes(ctx, graph.NodeFilter{Language: "go"})
+	if err != nil {
+		return 0, err
+	}
+	modules, err := l.store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodeService, Properties: map[string]string{"ecosystem": "go"}})
+	if err != nil {
+		return 0, err
+	}
+	goNodes = append(goNodes, modules...)
+	var sites []FileIndexEntry
+	if reader, ok := l.store.(referenceReader); ok {
+		seen := map[string]bool{}
+		for _, n := range goNodes {
+			if n.Language != "go" || !l.selected(n) || seen[n.FilePath] {
+				continue
+			}
+			seen[n.FilePath] = true
+			refs, e := reader.FileReferences(ctx, n.FilePath)
+			if e != nil {
+				return 0, e
+			}
+			sites = append(sites, refs...)
+		}
+	}
+	resolved, rich, err := resolveGoSites(ctx, l.store, goNodes, sites, false)
+	if err != nil {
+		return 0, err
+	}
+	for _, edge := range resolved {
+		if err := l.store.AddEdge(ctx, edge); err != nil {
+			return 0, err
+		}
+	}
 	// Query all Go callable nodes (functions, test functions, methods).
 	funcs, err := l.store.QueryNodes(ctx, graph.NodeFilter{
 		Type:     graph.NodeFunction,
@@ -51,19 +84,22 @@ func (l *Linker) linkCalls(ctx context.Context) (int, error) {
 		if n.Package == "" {
 			continue
 		}
-		if pkgFuncMap[n.Package] == nil {
-			pkgFuncMap[n.Package] = make(map[string][]*graph.Node)
+		if pkgFuncMap[goDir(n.FilePath)] == nil {
+			pkgFuncMap[goDir(n.FilePath)] = make(map[string][]*graph.Node)
 		}
 		// Index functions/test functions by Name.
 		if n.Type == graph.NodeFunction || n.Type == graph.NodeTestFunction {
-			pkgFuncMap[n.Package][n.Name] = append(pkgFuncMap[n.Package][n.Name], n)
+			pkgFuncMap[goDir(n.FilePath)][n.Name] = append(pkgFuncMap[goDir(n.FilePath)][n.Name], n)
 		}
 	}
 
 	// Find nodes with unresolved calls and resolve them.
-	linked := 0
+	linked := len(resolved)
 	for _, caller := range allCallable {
 		if !l.selected(caller) {
+			continue
+		}
+		if rich[caller.ID] {
 			continue
 		}
 		unresolvedStr, ok := caller.Properties["unresolved_calls"]
@@ -72,7 +108,7 @@ func (l *Linker) linkCalls(ctx context.Context) (int, error) {
 		}
 
 		names := strings.Split(unresolvedStr, ",")
-		funcMap := pkgFuncMap[caller.Package]
+		funcMap := pkgFuncMap[goDir(caller.FilePath)]
 		if funcMap == nil {
 			continue
 		}
@@ -143,5 +179,5 @@ func pickCallTarget(caller *graph.Node, candidates []*graph.Node) *graph.Node {
 			return c
 		}
 	}
-	return diffFile[0]
+	return nil
 }

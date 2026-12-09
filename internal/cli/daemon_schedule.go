@@ -4,12 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/imyousuf/CodeEagle/internal/cli/codeverbs"
+	"github.com/imyousuf/CodeEagle/internal/cli/timings"
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
 	"github.com/imyousuf/CodeEagle/internal/daemon/summaries"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/queue"
 	"github.com/imyousuf/CodeEagle/internal/search"
 	"github.com/imyousuf/CodeEagle/internal/vectorstore"
@@ -21,6 +26,10 @@ import (
 type captureKey struct{}
 type backgroundCapture struct{ result daemon.JobResult }
 type backgroundWork = daemon.BackgroundWork
+
+func isSymbolOperation(operation string) bool {
+	return operation == "callers" || operation == "refs" || operation == "find_symbol" || operation == "impls"
+}
 
 func (o *daemonOwner) startScheduler(ctx context.Context) error {
 	scheduler, err := daemon.NewScheduler(ctx, o.graph, func(ctx context.Context, r daemon.Request) (daemon.JobResult, error) {
@@ -77,6 +86,12 @@ func (o *daemonOwner) startScheduler(ctx context.Context) error {
 }
 
 func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Response, error) {
+	var timer *timings.QueryRecorder
+	if timings.Enabled(false) && isSymbolOperation(r.Operation) {
+		timer = timings.NewSymbol()
+		defer func() { fmt.Fprintf(os.Stderr, "symbols daemon %s %s\n", r.Operation, timer.Finish().Line()) }()
+	}
+	timer.Start("prepare")
 	ctx = context.WithValue(ctx, layerBranchKey{}, r.Branch)
 	if err := validateLayerBranch(r.Branch); err != nil {
 		return daemon.Response{}, err
@@ -140,6 +155,7 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		// dirty, untracked and deleted paths. A separate status probe would
 		// duplicate that work and race the one whose paths are actually used.
 	}
+	timer.Start("acquire")
 	lazy := false
 	if !write && r.Operation != "wait" && r.Operation != "summarize" {
 		lazy, err = needsLayerRead(ctx, o.graph, cfg)
@@ -170,14 +186,20 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			return daemon.Response{}, err
 		}
 	}
-	branch, reads, err := layerReadScopes(ctx, repoPaths(cfg))
+	timer.Start("prepare")
+	s, branch, err := layerReadView(ctx, o.graph, repoPaths(cfg))
 	if err != nil {
 		return daemon.Response{}, err
 	}
-	s, _, err := layerReadView(ctx, o.graph, repoPaths(cfg))
-	if err != nil {
-		return daemon.Response{}, err
+	// Package stamping needs the committed read order, not dirty/auxiliary
+	// scopes. Derive it from the acquired view without more Git subprocesses.
+	reads := []string{}
+	for _, scope := range s.ReadBranches() {
+		if scope != embedded.MeetingScope && scope != embedded.RelationScope && !strings.HasPrefix(scope, "@w/") {
+			reads = append(reads, scope)
+		}
 	}
+	symbolVerb := isSymbolOperation(r.Operation)
 	var response daemon.Response
 	summaryHits := map[string]uint64{}
 	summaryMethod := r.Operation
@@ -187,6 +209,7 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			summaryMethod = command.Path[0]
 		}
 	}
+	timer.Start("resolve")
 	err = s.Snapshot(ctx, func(snapshot context.Context) error {
 		snapshot, vectorReport := vectorstore.WithSearchReport(snapshot)
 		if o.postings != nil {
@@ -199,12 +222,13 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			if manualSummary != nil {
 				response = *manualSummary
 			} else {
-				response, e = o.handleOperation(snapshot, r)
+				response, e = o.handlePreparedOperation(snapshot, r, cfg, s, branch)
 			}
 			if e != nil {
 				return e
 			}
 		}
+		timer.Start("render")
 		response.View = view
 		response.Branch = r.Branch
 		for _, scope := range s.ReadBranches() {
@@ -226,7 +250,7 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 			return e
 		}
 		response.PendingEmbeddings = job.PendingEmbeddings
-		if o.vectors != nil {
+		if o.vectors != nil && !symbolVerb {
 			pending, err := o.vectors.PendingIDsInView(snapshot, s)
 			if err != nil {
 				return err
@@ -271,7 +295,7 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 		}
 		response.CompletedRevision = job.Completed
 		response.RequestedRevision = job.Requested
-		if !write {
+		if !write && !symbolVerb {
 			main := branch
 			if len(reads) > 0 {
 				main = reads[len(reads)-1]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
@@ -35,6 +36,37 @@ func setupTestIndexer(t *testing.T) (*Indexer, graph.Store) {
 	})
 
 	return idx, store
+}
+
+func TestWatchCompletionAfterHook(t *testing.T) {
+	idx, _ := setupTestIndexer(t)
+	idx.wcfg.Paths = []string{t.TempDir()}
+	idx.verbose = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	hooked, completed := false, false
+	idx.postIndexHook = func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("completion cancelled the hook: %v", err)
+		}
+		hooked = true
+		return nil
+	}
+	idx.log = func(format string, _ ...any) {
+		if strings.HasPrefix(format, "Initial indexing complete:") {
+			if !hooked {
+				t.Error("completion preceded required post-index work")
+			}
+			completed = true
+			cancel()
+		}
+	}
+	if err := idx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !hooked || !completed {
+		t.Fatalf("hook=%t completion=%t", hooked, completed)
+	}
 }
 
 func TestIndexFile(t *testing.T) {

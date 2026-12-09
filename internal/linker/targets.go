@@ -23,6 +23,7 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 	found := map[string]*graph.Node{}
 	files := map[string]bool{}
 	names := map[string]bool{}
+	constructors := map[string]bool{}
 	addFile := func(path string) error {
 		if files[path] {
 			return nil
@@ -45,6 +46,18 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 		}
 		for _, ref := range refs {
 			names[ref.Name] = true
+			if ref.RecvType != "" {
+				typ := receiverName(strings.TrimPrefix(ref.RecvType, "ret:"))
+				if i := strings.LastIndexByte(typ, '.'); i >= 0 {
+					typ = typ[i+1:]
+				}
+				if !strings.HasPrefix(typ, "interface") {
+					names[typ] = true
+				}
+				if strings.HasPrefix(ref.RecvType, "ret:") {
+					constructors[typ] = true
+				}
+			}
 		}
 	}
 	// Only source nodes determine dependencies; target nodes must not expand
@@ -97,20 +110,47 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 			}
 		}
 	}
-	for name := range names {
-		entries, err := index.SymbolsNamed(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			if found[e.NodeID] != nil {
+	queried := map[string]bool{}
+	for len(queried) < len(names) {
+		for name := range names {
+			if queried[name] {
 				continue
 			}
-			n, err := r.base.GetNode(ctx, e.NodeID)
+			queried[name] = true
+			entries, err := index.SymbolsNamed(ctx, name)
 			if err != nil {
 				return nil, err
 			}
-			found[n.ID] = n
+			for _, e := range entries {
+				if found[e.NodeID] != nil {
+					continue
+				}
+				n, err := r.base.GetNode(ctx, e.NodeID)
+				if err != nil {
+					return nil, err
+				}
+				found[n.ID] = n
+				if n.Language == "go" && n.Type == graph.NodeMethod {
+					names[receiverName(n.Properties["receiver"])] = true
+				}
+				if n.Language == "go" && n.Type == graph.NodeInterface {
+					for method := range interfaceMethods(n) {
+						names[method] = true
+					}
+				}
+				if n.Language == "go" && constructors[n.Name] && (n.Type == graph.NodeFunction || n.Type == graph.NodeTestFunction) {
+					if err := addFile(n.FilePath); err != nil {
+						return nil, err
+					}
+					typ := receiverName(goResultType(n.Signature))
+					if i := strings.LastIndexByte(typ, '.'); i >= 0 {
+						typ = typ[i+1:]
+					}
+					if typ != "" {
+						names[typ] = true
+					}
+				}
+			}
 		}
 	}
 	filters := []graph.NodeFilter{}
@@ -130,6 +170,29 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 		}
 		for _, n := range ns {
 			found[n.ID] = n
+		}
+	}
+	// A method may be promoted through an embedded interface/store. Load its
+	// declaration file so the structural fields are available even when the
+	// classifier changed the receiver node from Struct to DTO/DomainModel.
+	needsMethods := false
+	for _, n := range found {
+		if n.Type == graph.NodeInterface {
+			needsMethods = true
+			break
+		}
+	}
+	if needsMethods {
+		var methodFiles []string
+		for _, n := range found {
+			if n.Language == "go" && n.Type == graph.NodeMethod {
+				methodFiles = append(methodFiles, n.FilePath)
+			}
+		}
+		for _, file := range methodFiles {
+			if err := addFile(file); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var out []*graph.Node

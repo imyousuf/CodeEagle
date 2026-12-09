@@ -4,12 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/daemon"
+	"github.com/imyousuf/CodeEagle/internal/docs"
+	"github.com/imyousuf/CodeEagle/internal/embedding"
+	"github.com/imyousuf/CodeEagle/internal/gitutil"
+	"github.com/imyousuf/CodeEagle/internal/search"
+	"github.com/imyousuf/CodeEagle/internal/testutil/synthrepo"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -85,4 +96,185 @@ func TestOwnerSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened.Close()
+}
+
+// Exercise the scheduler, view acquisition and response stamping through the
+// real socket, rather than timing only the underlying graph search.
+func TestSymbolSocketFreshWorktree(t *testing.T) {
+	t.Setenv("CODEEAGLE_TIMINGS", "1")
+	ctx := context.Background()
+	root := t.TempDir()
+	repo, err := synthrepo.Generate(ctx, filepath.Join(root, "repo"), synthrepo.Options{Files: 1024, History: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo.Dir, "probe.go"), []byte("package probe\nfunc SocketTarget() {}\nfunc SocketCaller() { SocketTarget() }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture helper runs Git only in this disposable repository.
+	cmdGit := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "commit.gpgsign=false", "-c", "user.name=Socket test", "-c", "user.email=socket@example.invalid"}, args...)...)
+		cmd.Dir = repo.Dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git: %v %s", err, out)
+		}
+	}
+	cmdGit("add", "probe.go")
+	cmdGit("commit", "-qm", "socket probe")
+	pin, err := repo.Worktree(ctx, "pin", "main", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinHead := func() string {
+		cmd := exec.Command("git", "rev-parse", "HEAD")
+		cmd.Dir = pin
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}()
+	// The default main advances beyond the pin. Every detached copy now
+	// has the same genuine, non-empty Go overlay rather than an empty layer.
+	for _, path := range append(append([]string{}, repo.Sources...), "probe.go") {
+		if !strings.HasSuffix(path, ".go") {
+			continue
+		}
+		full := filepath.Join(repo.Dir, path)
+		body, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, append([]byte("// main advanced\n"), body...), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmdGit("add", "-A")
+	cmdGit("commit", "-qm", "advance main past pin")
+	embedding.RegisterProvider("socket-offline", func(embedding.Config) (embedding.Provider, error) { return postingsEmbedder{}, nil })
+	docs.RegisterProvider("socket-offline", func(docs.Config) (docs.Provider, error) { return nil, nil })
+	cfg := &config.Config{ConfigDir: filepath.Join(root, "cfg"), Repositories: []config.RepositoryConfig{{Path: pin}}}
+	cfg.Graph.DBPath = filepath.Join(root, "db")
+	if err := os.MkdirAll(cfg.ConfigDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Watch.Exclude = []string{".git", "**/.git/**"}
+	cfg.Docs.Provider = "socket-offline"
+	cfg.Agents.EmbeddingProvider = "socket-offline"
+	off := false
+	cfg.Relations.Enabled = &off
+	quiet := func(string, ...any) {}
+	mainCfg := *cfg
+	mainCfg.Repositories = []config.RepositoryConfig{{Path: repo.Dir}}
+	if err := RunSync(ctx, &mainCfg, repoPaths(&mainCfg), false, false, quiet, quiet); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := openDaemonOwner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	owner.vectors, err = openVectorStore(&mainCfg, owner.graph.View("main", []string{"main"}), "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := owner.vectors.Load(); err != nil || !loaded {
+		t.Fatal(err)
+	}
+	if err := owner.serve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client, err := daemon.Discover(cfg.Graph.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(root, method string) time.Duration {
+		payload, _ := json.Marshal(search.SymbolRequest{Method: method, Name: "SocketTarget", Limit: 20})
+		start := time.Now()
+		reply, err := client.Call(ctx, daemon.Request{Operation: method, ViewRoot: root, Payload: payload})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result search.SymbolResult
+		if err := json.Unmarshal(reply.Payload, &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Results) != 1 {
+			t.Fatalf("%s: %+v", method, result)
+		}
+		if method == "callers" && (result.Results[0].Name != "SocketCaller" || len(result.Results[0].Lines) != 1 || result.Results[0].Lines[0] != 3) {
+			t.Fatalf("bad call evidence: %+v", result)
+		}
+		if method == "callers" {
+			remote := &daemon.GraphClient{Client: client, ViewRoot: root}
+			es, err := remote.GetEdges(ctx, result.Results[0].TargetID, graph.EdgeCalls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := gitutil.ResolveIdentity(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, e := range es {
+				if e.SourceID == result.Results[0].ID {
+					found = true
+					if e.Properties[graph.PropGraphSource] != id.CommittedScope() {
+						t.Fatalf("cached provenance: %v want %s", e.Properties, id.CommittedScope())
+					}
+				}
+			}
+			if !found {
+				t.Fatal("missing cached call edge")
+			}
+		}
+		return elapsed
+	}
+	call(pin, "callers")
+	warm := call(pin, "callers")
+	var overhead []time.Duration
+	for i := 0; i < 3; i++ {
+		dir, err := repo.Worktree(ctx, fmt.Sprintf("first%d", i), pinHead, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total := call(dir, "callers")
+		t.Logf("fresh=%d first_callers=%s warm_pin=%s", i, total, warm)
+		split, err := repo.Worktree(ctx, fmt.Sprintf("split%d", i), pinHead, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		acquire := call(split, "find_symbol")
+		before := owner.graph.ResolutionCacheStats()
+		resolve := call(split, "callers")
+		after := owner.graph.ResolutionCacheStats()
+		// At most the cheap per-view cache entry may build: the equivalent
+		// content was resolved by the original pin, regardless of ViewID.
+		if after.Builds-before.Builds > 1 {
+			t.Fatalf("equivalent pin rebuilt resolver: before=%+v after=%+v", before, after)
+		}
+		t.Logf("cache=%+v", after)
+		overhead = append(overhead, resolve-warm)
+		t.Logf("split=%d acquisition=%s post_acquisition_callers=%s", i, acquire, resolve)
+	}
+	sort.Slice(overhead, func(i, j int) bool { return overhead[i] < overhead[j] })
+	if overhead[1] > warm/5+50*time.Millisecond {
+		t.Fatalf("median cold callers overhead %s vs warm %s", overhead[1], warm)
+	}
+	// Measure a genuinely new overlay as well: it must build, not reuse
+	// unrelated pin results. This additional function has no SocketTarget call.
+	newDir, err := repo.Worktree(ctx, "unseen", pinHead, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newDir, "unseen.go"), []byte("package probe\nfunc Unseen() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := owner.graph.ResolutionCacheStats()
+	t.Logf("new_overlay_first_callers=%s", call(newDir, "callers"))
+	after := owner.graph.ResolutionCacheStats()
+	if after.Builds-before.Builds < 2 {
+		t.Fatalf("new artifact reused old resolution: before=%+v after=%+v", before, after)
+	}
 }

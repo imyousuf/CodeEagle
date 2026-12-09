@@ -24,17 +24,27 @@ func Enabled(verbose bool) bool {
 type QueryReport struct {
 	PhasesNS map[string]int64
 	TotalNS  int64
+	phases   []string
 }
 
 // QueryRecorder tracks one rag or where search. A nil recorder disables
 // measurement, so the default path allocates nothing and prints nothing.
 // It is used only by the goroutine running the search.
 type QueryRecorder struct {
+	phases  []string
 	now     func() time.Time
 	started time.Time
 	phaseAt time.Time
 	active  string
 	elapsed map[string]int64
+}
+
+// NewSymbol records symbol-command work separately from the rag/where phases.
+func NewSymbol() *QueryRecorder {
+	r := NewQuery()
+	r.phases = []string{"prepare", "acquire", "resolve", "render"}
+	r.elapsed = make(map[string]int64, len(r.phases))
+	return r
 }
 
 // NewQuery starts measuring total wall time for one search.
@@ -66,7 +76,7 @@ func (r *QueryRecorder) Finish() QueryReport {
 		return QueryReport{}
 	}
 	r.Start("")
-	return QueryReport{PhasesNS: r.elapsed, TotalNS: r.now().Sub(r.started).Nanoseconds()}
+	return QueryReport{PhasesNS: r.elapsed, TotalNS: r.now().Sub(r.started).Nanoseconds(), phases: r.phases}
 }
 
 // Line renders one timings line in integer milliseconds, truncated toward zero:
@@ -74,7 +84,11 @@ func (r *QueryRecorder) Finish() QueryReport {
 func (r QueryReport) Line() string {
 	var b strings.Builder
 	b.Grow(64)
-	for i, phase := range queryPhases {
+	phases := r.phases
+	if len(phases) == 0 {
+		phases = queryPhases[:]
+	}
+	for i, phase := range phases {
 		if i > 0 {
 			b.WriteByte(' ')
 		}

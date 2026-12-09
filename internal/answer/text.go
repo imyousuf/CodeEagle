@@ -52,8 +52,37 @@ func (o Opts) roots() []string {
 func queryPieces(method string, q Query, o Opts, cache *lineCache) []piece {
 	sites := make([]site, 0)
 	if q.Result != nil {
+		positions := map[string]int{}
+		targets := map[string]map[string]bool{}
 		for _, h := range q.Result.Results {
-			sites = append(sites, newSite(h, o, cache))
+			lines := []int{h.Line}
+			if (method == "callers" || method == "refs") && len(h.Lines) > 0 {
+				lines = h.Lines
+			}
+			for _, line := range lines {
+				at := h
+				at.Line, at.Lines = line, nil
+				if line != h.Line {
+					at.Text = ""
+				}
+				s := newSite(at, o, cache)
+				if method == "callers" || method == "refs" {
+					key := fmt.Sprintf("%s\x00%d\x00%s\x00%t", s.path, s.line, s.name, s.resolved)
+					if _, ok := positions[key]; !ok {
+						positions[key] = len(sites)
+						sites = append(sites, s)
+					}
+					if h.Confidence == "dispatch" && h.TargetID != "" {
+						if targets[key] == nil {
+							targets[key] = map[string]bool{}
+						}
+						targets[key][h.TargetID] = true
+						sites[positions[key]].impls = len(targets[key])
+					}
+				} else {
+					sites = append(sites, s)
+				}
+			}
 		}
 	}
 	sort.SliceStable(sites, func(i, j int) bool { return sites[i].before(sites[j]) })
@@ -288,6 +317,9 @@ func formatHit(s site, ids bool, prefix string, withText bool) string {
 		b.WriteString("  ")
 		b.WriteString(s.name)
 	}
+	if s.impls > 0 {
+		fmt.Fprintf(&b, " -> %d impls", s.impls)
+	}
 	if ids && s.id != "" {
 		b.WriteString("  ")
 		b.WriteString(s.id)
@@ -430,6 +462,7 @@ func suggestBudget(budget int) int {
 type site struct {
 	path, dir, name, text, id string
 	line                      int
+	impls                     int
 	kind                      graph.NodeType
 	service                   string
 	test, resolved            bool

@@ -26,6 +26,38 @@ type resolutionStore struct {
 	edges map[string]*graph.Edge
 }
 
+func (s *resolutionStore) FileReferences(ctx context.Context, path string) ([]FileIndexEntry, error) {
+	if reader, ok := s.Store.(referenceReader); ok {
+		return reader.FileReferences(ctx, path)
+	}
+	return nil, nil
+}
+
+func (s *resolutionStore) GoImplementors(ctx context.Context, id string) ([]*graph.Node, error) {
+	if reader, ok := s.Store.(interface {
+		GoImplementors(context.Context, string) ([]*graph.Node, error)
+	}); ok {
+		return reader.GoImplementors(ctx, id)
+	}
+	return nil, nil
+}
+
+// Keep positional evidence when the indexer writes through change capture.
+func (c *Changes) ReplaceFileWithReferences(ctx context.Context, path string, ns []*graph.Node, es []*graph.Edge, refs []FileIndexEntry) error {
+	if err := c.capture(ctx, path); err != nil {
+		return err
+	}
+	for _, n := range ns {
+		c.classify(n)
+	}
+	if writer, ok := c.base.(interface {
+		ReplaceFileWithReferences(context.Context, string, []*graph.Node, []*graph.Edge, []FileIndexEntry) error
+	}); ok {
+		return writer.ReplaceFileWithReferences(ctx, path, ns, es, refs)
+	}
+	return c.base.ReplaceFile(ctx, path, ns, es)
+}
+
 func (s *resolutionStore) QueryNodes(ctx context.Context, f graph.NodeFilter) ([]*graph.Node, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -61,6 +93,9 @@ func (r *Resolver) ResolveFile(ctx context.Context, path string) ([]*graph.Edge,
 	return r.ResolveFiles(ctx, []string{path})
 }
 func (r *Resolver) ResolveFiles(ctx context.Context, paths []string) ([]*graph.Edge, error) {
+	if len(paths) == 0 {
+		return nil, ctx.Err()
+	}
 	nodes, err := r.loadTargets(ctx, paths)
 	if err != nil {
 		return nil, err

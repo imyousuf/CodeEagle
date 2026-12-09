@@ -40,6 +40,20 @@ func TestQueryLineFormat(t *testing.T) {
 	}
 }
 
+func TestSymbolRecorderPhases(t *testing.T) {
+	r := NewSymbol()
+	now := time.Unix(0, 0)
+	r.now = func() time.Time { return now }
+	r.started = now
+	for _, phase := range []string{"prepare", "acquire", "resolve", "render"} {
+		r.Start(phase)
+		now = now.Add(2 * time.Millisecond)
+	}
+	if got := r.Finish().Line(); got != "prepare=2ms acquire=2ms resolve=2ms render=2ms total=8ms" {
+		t.Fatal(got)
+	}
+}
+
 func TestQueryLineOnlyWithFlagOrEnv(t *testing.T) {
 	report := QueryReport{
 		PhasesNS: map[string]int64{
