@@ -1,0 +1,16 @@
+impact orders.CreateOrder (Function, orders/orders.go:3) — 4 callers in 3 pkgs, 2 tests, 1 endpoint, 5 services
+callers by package (4 in 3 pkgs):
+  worker (2 in 1 file): worker/sync.go:5 worker.SyncOrders (L6,7), worker/sync.go:10 worker.RetryOrders (L11)
+  api (1 in 1 file): api/routes.go:12 api.HandleCreateOrder (L13)
+  billing (1 in 1 file): billing/charge.go:5 billing.Charge (L6)
+tests (2 in 2 files):
+  orders/orders_test.go:5 orders.TestCreateOrder (L6) [Calls/static]
+  worker/sync_test.go:8 worker.TestWorkerCreateOrder (L9) [Calls/static]
+endpoints (1):
+  ANY /orders (api/routes.go:9, via api.HandleCreateOrder) -> consumed by web
+services (5):
+  worker (2 callers, 1 pkg, 1 test)
+  api (1 caller, 1 pkg, 1 endpoint)
+  billing (1 caller, 1 pkg)
+  web (consumes ANY /orders)
+  orders (1 test, owner)

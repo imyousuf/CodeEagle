@@ -1,0 +1,19 @@
+impact core.Process (Function, core/engine.go:10) — 76 callers in 26 pkgs, 8 tests, 1 endpoint, 4 services
+callers by package (76 in 26 pkgs):
+  apps/pkg00: 3 callers in 3 files
+  apps/pkg01: 3 callers in 3 files
+  apps/pkg02: 3 callers in 3 files
+  apps/pkg03: 3 callers in 3 files
+  apps/pkg04: 3 callers in 3 files
+  apps/pkg05: 3 callers in 3 files
+  apps/pkg06: 3 callers in 3 files
+  apps/pkg07: 3 callers in 3 files
+  … +18 more pkgs (52 callers; --budget 8000)
+tests: 8 in 4 files  --tests to list
+endpoints (1):
+  POST /v1/process
+services (4):
+  apps
+  edge
+  portal
+  core

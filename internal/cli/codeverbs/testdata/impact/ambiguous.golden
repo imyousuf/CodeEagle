@@ -1,0 +1,3 @@
+impact SharedHelper: ambiguous (2 definitions; use --in <dir> or qualified name)
+  billing/charge.go:9 func SharedHelper()
+  orders/orders.go:8 func SharedHelper()
