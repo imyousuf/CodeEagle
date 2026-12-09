@@ -2,7 +2,10 @@ package linker
 
 import (
 	"context"
+	"net/url"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
@@ -33,9 +36,9 @@ func (l *Linker) linkAPICalls(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	// Build endpoint index: normalized path → endpoint node.
-	// An endpoint might have a full_path (resolved with prefix) or just path.
-	endpointIndex := make(map[string]*graph.Node)
+	// Keep all endpoints at a path: different methods and services frequently
+	// share a URL. A map to one node silently picked an arbitrary destination.
+	var endpointIndex []apiEndpointPath
 	for _, ep := range endpoints {
 		fullPath := ep.Properties["full_path"]
 		if fullPath == "" {
@@ -44,22 +47,20 @@ func (l *Linker) linkAPICalls(ctx context.Context) (int, error) {
 		if fullPath == "" {
 			continue
 		}
-		normalized := normalizeURLPath(fullPath)
-		endpointIndex[normalized] = ep
+		normalized := normalizeAPIPath(fullPath)
+		endpointIndex = append(endpointIndex, apiEndpointPath{node: ep, path: normalized, segments: urlSegments(normalized)})
+		// A directory-level mount can be incomplete when multiple routers are
+		// registered there. Keep the declared route as weaker suffix evidence.
+		if raw := normalizeAPIPath(ep.Properties["path"]); ep.Properties["path"] != "" && raw != normalized {
+			endpointIndex = append(endpointIndex, apiEndpointPath{node: ep, path: raw, segments: urlSegments(raw)})
+		}
 	}
+	sort.Slice(endpointIndex, func(i, j int) bool { return endpointIndex[i].node.ID < endpointIndex[j].node.ID })
 
 	// Query services for service-level edge creation.
 	services, err := l.store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodeService})
 	if err != nil {
 		return 0, err
-	}
-	serviceByGroup := make(map[string]*graph.Node)
-	for _, svc := range services {
-		group := topDir(svc.FilePath)
-		if group == "" {
-			group = svc.Name
-		}
-		serviceByGroup[group] = svc
 	}
 
 	// Track service-level edges to avoid duplicates.
@@ -71,51 +72,63 @@ func (l *Linker) linkAPICalls(ctx context.Context) (int, error) {
 			continue
 		}
 		callPath := call.Properties["path"]
-		if callPath == "" {
+		if callPath == "" || strings.EqualFold(callPath, "UNKNOWN") {
 			continue
 		}
 
-		normalized := normalizeURLPath(callPath)
-		ep := matchEndpoint(normalized, endpointIndex)
-		if ep == nil {
+		normalized := normalizeAPIPath(callPath)
+		matches := matchAPICandidates(normalized, call.Properties["http_method"], endpointIndex)
+		if len(matches) == 0 {
 			continue
 		}
-
-		// Create EdgeConsumes from the calling dependency → endpoint.
-		consumeEdge := &graph.Edge{
-			ID:       graph.NewNodeID(string(graph.EdgeConsumes), call.ID, ep.ID),
-			Type:     graph.EdgeConsumes,
-			SourceID: call.ID,
-			TargetID: ep.ID,
-			Properties: map[string]string{
-				"resolved": "true",
-			},
+		confidence := "static"
+		if len(matches) > 1 {
+			confidence = "low"
 		}
-		if err := l.store.AddEdge(ctx, consumeEdge); err != nil {
-			continue
+		if len(matches) == 1 && matches[0].Properties["full_path"] != "" {
+			full := normalizeAPIPath(matches[0].Properties["full_path"])
+			if apiPathScore(normalized, urlSegments(normalized), apiEndpointPath{path: full, segments: urlSegments(full)}) == 0 {
+				confidence = "low"
+			}
 		}
+		for _, ep := range matches {
 
-		// Create service-level EdgeDependsOn if both sides have services.
-		callerGroup := topDir(call.FilePath)
-		callerSvc := serviceByGroup[callerGroup]
-		endpointGroup := topDir(ep.FilePath)
-		endpointSvc := serviceByGroup[endpointGroup]
+			// Create EdgeConsumes from the calling dependency → endpoint.
+			consumeEdge := &graph.Edge{
+				ID:       graph.NewNodeID(string(graph.EdgeConsumes), call.ID, ep.ID),
+				Type:     graph.EdgeConsumes,
+				SourceID: call.ID,
+				TargetID: ep.ID,
+				Properties: map[string]string{
+					"resolved":   strconv.FormatBool(confidence != "low"),
+					"confidence": confidence,
+					"owner_path": call.FilePath,
+				},
+			}
+			if err := l.store.AddEdge(ctx, consumeEdge); err != nil {
+				continue
+			}
 
-		if callerSvc != nil && endpointSvc != nil && callerSvc.ID != endpointSvc.ID {
-			depKey := callerSvc.ID + "→" + endpointSvc.ID
-			if !serviceDeps[depKey] {
-				depEdge := &graph.Edge{
-					ID:       graph.NewNodeID(string(graph.EdgeDependsOn), callerSvc.ID, endpointSvc.ID),
-					Type:     graph.EdgeDependsOn,
-					SourceID: callerSvc.ID,
-					TargetID: endpointSvc.ID,
-					Properties: map[string]string{
-						"kind":       "api_dependency",
-						"owner_path": call.FilePath,
-					},
-				}
-				if err := l.store.AddEdge(ctx, depEdge); err == nil {
-					serviceDeps[depKey] = true
+			// Create service-level EdgeDependsOn if both sides have services.
+			callerSvc := serviceAtPath(call.FilePath, services)
+			endpointSvc := serviceAtPath(ep.FilePath, services)
+
+			if confidence != "low" && callerSvc != nil && endpointSvc != nil && callerSvc.ID != endpointSvc.ID {
+				depKey := callerSvc.ID + "→" + endpointSvc.ID
+				if !serviceDeps[depKey] {
+					depEdge := &graph.Edge{
+						ID:       graph.NewNodeID(string(graph.EdgeDependsOn), callerSvc.ID, endpointSvc.ID),
+						Type:     graph.EdgeDependsOn,
+						SourceID: callerSvc.ID,
+						TargetID: endpointSvc.ID,
+						Properties: map[string]string{
+							"kind":       "api_dependency",
+							"owner_path": call.FilePath,
+						},
+					}
+					if err := l.store.AddEdge(ctx, depEdge); err == nil {
+						serviceDeps[depKey] = true
+					}
 				}
 			}
 		}
@@ -134,7 +147,18 @@ var paramPattern = regexp.MustCompile(`\{[^}]+\}|:[a-zA-Z_][a-zA-Z0-9_]*|<[^>]+>
 // - Strip trailing slash
 // - Replace path parameters ({id}, :id, <id>) with *
 func normalizeURLPath(p string) string {
-	p = strings.ToLower(p)
+	return strings.ToLower(normalizeAPIPath(p))
+}
+
+// URL hosts are removed before matching; path literals remain case sensitive.
+func normalizeAPIPath(p string) string {
+	p = strings.TrimSpace(p)
+	if parsed, err := url.Parse(p); err == nil && parsed.Host != "" && (parsed.Scheme == "http" || parsed.Scheme == "https" || parsed.Scheme == "") {
+		p = parsed.EscapedPath()
+	}
+	p, _, _ = strings.Cut(p, "?")
+	p, _, _ = strings.Cut(p, "#")
+	p = strings.ReplaceAll(p, "${", "{")
 	p = strings.TrimRight(p, "/")
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
@@ -144,35 +168,86 @@ func normalizeURLPath(p string) string {
 	return p
 }
 
-// matchEndpoint tries to match a normalized call path to an endpoint.
-// First tries exact match, then suffix matching (for API gateway prefixes).
-func matchEndpoint(callPath string, index map[string]*graph.Node) *graph.Node {
-	// Exact match.
-	if ep, ok := index[callPath]; ok {
-		return ep
-	}
+type apiEndpointPath struct {
+	node     *graph.Node
+	path     string
+	segments []string
+}
 
-	// Suffix match: the call path might have an extra prefix (e.g., /backend/api/v1/...)
-	// while the endpoint is /api/v1/...
-	for epPath, ep := range index {
-		if strings.HasSuffix(callPath, epPath) {
-			return ep
+func urlSegments(p string) []string {
+	p = strings.Trim(p, "/")
+	if p == "" {
+		return nil
+	}
+	return strings.Split(p, "/")
+}
+
+// Compare aligned suffixes by whole segment. Wildcards can stand for a host,
+// gateway prefix or one path parameter; a static segment must anchor a match.
+// Prefer full and then most-specific suffix matches, never map iteration order.
+func apiPathScore(call string, a []string, ep apiEndpointPath) int {
+	b := ep.segments
+	n := min(len(a), len(b))
+	if n == 0 {
+		if call == "/" && ep.path == "/" {
+			return 10000
 		}
-		if strings.HasSuffix(epPath, callPath) {
-			return ep
+		return 0
+	}
+	anchors := 0
+	for i := 1; i <= n; i++ {
+		x, y := a[len(a)-i], b[len(b)-i]
+		if x == "*" || y == "*" {
+			continue
+		}
+		if x != y {
+			return 0
+		}
+		anchors++
+	}
+	if anchors == 0 {
+		return 0
+	}
+	score := anchors*100 + n
+	if len(a) == len(b) {
+		score += 10000
+	}
+	return score
+}
+
+func matchAPICandidates(callPath, method string, index []apiEndpointPath) []*graph.Node {
+	a := urlSegments(callPath)
+	method = strings.ToUpper(method)
+	best := 0
+	var matches []*graph.Node
+	seen := map[string]bool{}
+	for _, ep := range index {
+		m := strings.ToUpper(ep.node.Properties["http_method"])
+		if m == "" {
+			m = strings.ToUpper(ep.node.Properties["method"])
+		}
+		if method != "" && method != "UNKNOWN" && method != "ANY" && m != "" && m != "ANY" && m != "UNKNOWN" && m != method {
+			continue
+		}
+		score := apiPathScore(callPath, a, ep)
+		if score > 0 && method != "" && method != "UNKNOWN" && method != "ANY" && method == m {
+			score += 10
+		}
+		if score == 0 || score < best {
+			continue
+		}
+		if score > best {
+			matches = nil
+			clear(seen)
+			best = score
+		}
+		if !seen[ep.node.ID] {
+			matches = append(matches, ep.node)
+			seen[ep.node.ID] = true
 		}
 	}
-
-	// Wildcard-aware match: compare segments, treating * as wildcard.
-	callSegments := strings.Split(callPath, "/")
-	for epPath, ep := range index {
-		epSegments := strings.Split(epPath, "/")
-		if matchSegments(callSegments, epSegments) {
-			return ep
-		}
-	}
-
-	return nil
+	sort.Slice(matches, func(i, j int) bool { return matches[i].ID < matches[j].ID })
+	return matches
 }
 
 // matchSegments checks whether two URL segment slices match, treating *

@@ -44,15 +44,6 @@ func (l *Linker) linkEndpoints(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	serviceByGroup := make(map[string]*graph.Node)
-	for _, svc := range services {
-		group := topDir(svc.FilePath)
-		if group == "" {
-			// Auto-detected services have no FilePath; use Name as group.
-			group = svc.Name
-		}
-		serviceByGroup[group] = svc
-	}
 
 	linked := 0
 	for _, ep := range endpoints {
@@ -73,9 +64,8 @@ func (l *Linker) linkEndpoints(ctx context.Context) (int, error) {
 		}
 
 		// Find the containing service based on file path.
-		group := topDir(ep.FilePath)
-		svc, ok := serviceByGroup[group]
-		if !ok {
+		svc := serviceAtPath(ep.FilePath, services)
+		if svc == nil {
 			continue
 		}
 
@@ -97,15 +87,43 @@ func (l *Linker) linkEndpoints(ctx context.Context) (int, error) {
 	return linked, nil
 }
 
+// Explicit nested services win over their enclosing directory or go.mod.
+func serviceAtPath(file string, services []*graph.Node) *graph.Node {
+	file = filepath.ToSlash(filepath.Clean(file))
+	var best *graph.Node
+	bestLen := -1
+	for _, svc := range services {
+		dir := filepath.ToSlash(filepath.Dir(svc.FilePath))
+		if svc.FilePath == "" {
+			dir = svc.Name
+			if dir == "(root)" {
+				dir = "."
+			}
+		}
+		if dir != "." && file != dir && !strings.HasPrefix(file, dir+"/") {
+			continue
+		}
+		specificity := len(dir)
+		if dir == "." {
+			specificity = 0
+		}
+		if specificity > bestLen || (specificity == bestLen && best != nil && svc.ID < best.ID) {
+			best = svc
+			bestLen = specificity
+		}
+	}
+	return best
+}
+
 // resolveFullPath resolves a route path to its full form by prepending
 // any router mount prefix from the same directory or an ancestor directory.
 func resolveFullPath(filePath, routePath string, prefixByDir map[string]string) string {
 	dir := filepath.Dir(filepath.ToSlash(filePath))
 
 	// Walk up directory tree looking for a matching prefix.
-	for dir != "" && dir != "." {
+	for dir != "" {
 		if prefix, ok := prefixByDir[dir]; ok {
-			return normalizePath(prefix + routePath)
+			return normalizePath(strings.TrimRight(prefix, "/") + "/" + strings.TrimLeft(routePath, "/"))
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
