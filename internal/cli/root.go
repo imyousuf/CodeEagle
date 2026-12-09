@@ -31,7 +31,7 @@ in deep codebase understanding.
 
 Commands:
   init       Initialize a .CodeEagle/ project directory
-  config     View or edit project configuration
+  config     Project configuration; config KEY shows where an env key is read
   watch      Start watching and building/updating the knowledge graph
   status     Show indexing status and graph stats
   agent      Interact with AI agents (plan, design, review)
@@ -77,13 +77,14 @@ func init() {
 	bindFlag("project_name", "project-name")
 
 	// Add subcommands
-	rootCmd.AddCommand(codeverbs.Commands(func(ctx context.Context, op string, payload json.RawMessage) (json.RawMessage, error) {
+	verbCmds := codeverbs.Commands(func(ctx context.Context, op string, payload json.RawMessage) (json.RawMessage, error) {
 		cfg, err := config.LoadForReading()
 		if err != nil {
 			return nil, err
 		}
 		return dispatchCodeVerb(ctx, cfg, op, payload)
-	})...)
+	})
+	rootCmd.AddCommand(mergeConfigVerb(verbCmds)...)
 	rootCmd.AddCommand(newInitCmd())
 	rootCmd.AddCommand(newWatchCmd())
 	rootCmd.AddCommand(newStatusCmd())
@@ -106,7 +107,6 @@ func init() {
 	rootCmd.AddCommand(newMCPCmd())
 	rootCmd.AddCommand(newVersionCmd())
 	rootCmd.AddCommand(newUpdateCmd())
-	rootCmd.AddCommand(newConfigCmd())
 	rootCmd.AddCommand(newVectorIndexCmd())
 	rootCmd.AddCommand(newRagCmd())
 	queueCmd := newQueueCmd()

@@ -40,6 +40,38 @@ Use 'config edit' to edit configuration interactively.`,
 	return cmd
 }
 
+// mergeConfigVerb folds the project-configuration command into the config
+// code verb, which shares its name: with no argument `config` shows the
+// project's configuration as before, `config edit` edits it, and
+// `config KEY` reports where an environment key is defined and read. Without
+// a config verb the project-configuration command is returned on its own.
+func mergeConfigVerb(verbs []*cobra.Command) []*cobra.Command {
+	legacy := newConfigCmd()
+	for _, c := range verbs {
+		if c.Name() != "config" {
+			continue
+		}
+		lookup := c.RunE
+		c.Use = "config [KEY]"
+		c.Short = "Show project configuration, or where an environment key is defined and read"
+		c.Long = legacy.Long + "\n\nWith a KEY, lists where that environment key is defined, read and defaulted " +
+			"across Go, Python, TypeScript, compose, Kubernetes/Helm, Terraform and workflow files."
+		c.Args = cobra.MaximumNArgs(1)
+		c.RunE = func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return runConfigView(cmd, args)
+			}
+			return lookup(cmd, args)
+		}
+		for _, sub := range legacy.Commands() {
+			legacy.RemoveCommand(sub)
+			c.AddCommand(sub)
+		}
+		return verbs
+	}
+	return append(verbs, legacy)
+}
+
 func runConfigView(cmd *cobra.Command, args []string) error {
 	cfg, err := config.Load()
 	if err != nil {
