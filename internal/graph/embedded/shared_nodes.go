@@ -109,12 +109,14 @@ func (s *BranchStore) sharedMutations(ctx context.Context, txn *badger.Txn, file
 		}
 		if len(contributors) == 0 {
 			for _, prefix := range []string{prefixIdxEdge, prefixIdxReverseEdge} {
-				ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefix, s.writeBranch, id)))
-				if err != nil {
-					return nil, err
-				}
-				for _, eid := range ids {
+				for _, row := range scanIndexRows(txn, []byte(fmt.Sprintf("%s%s:%s:", prefix, s.writeBranch, id))) {
+					eid := row.id
 					e, err := getEdgeInTxn(txn, s.writeBranch, eid)
+					if errors.Is(err, badger.ErrKeyNotFound) {
+						// A row left by older code; its edge is already gone.
+						out = append(out, fileMutation{key: row.key, remove: true})
+						continue
+					}
 					if err != nil {
 						return nil, err
 					}

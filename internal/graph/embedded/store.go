@@ -1,6 +1,7 @@
 package embedded
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -921,6 +922,30 @@ func buildEdgeIndexPrefix(prefix, branch, nodeID string, edgeType graph.EdgeType
 
 // scanIndexPrefix scans all keys with the given prefix and extracts the trailing
 // ID segment (the last colon-separated part).
+// indexRow is one secondary-index key and the ID it ends in.
+type indexRow struct {
+	key []byte
+	id  string
+}
+
+// scanIndexRows is scanIndexPrefix that also returns each row's key, so a
+// caller that finds the row's target missing can delete the row itself.
+func scanIndexRows(txn *badger.Txn, prefix []byte) []indexRow {
+	var rows []indexRow
+	opts := badger.DefaultIteratorOptions
+	opts.PrefetchValues = false
+	opts.Prefix = prefix
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	for it.Seek(prefix); it.Valid(); it.Next() {
+		key := it.Item().KeyCopy(nil)
+		if idx := bytes.LastIndexByte(key, ':'); idx >= 0 && idx < len(key)-1 {
+			rows = append(rows, indexRow{key: key, id: string(key[idx+1:])})
+		}
+	}
+	return rows
+}
+
 func scanIndexPrefix(txn *badger.Txn, prefix []byte) ([]string, error) {
 	var ids []string
 	opts := badger.DefaultIteratorOptions

@@ -294,3 +294,42 @@ func TestReplaceFileChunksOnlyAtBadgerLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An index written by older code can hold rows whose edge record is gone.
+// Replacing the file must remove those rows instead of failing: a sync that
+// stops on one stale row can never repair the index. Rows under the other
+// endpoint ("other") cannot be found without the edge record; they go when
+// that file is replaced, and readers already skip them.
+func TestReplaceFileDropsRowsOfMissingEdges(t *testing.T) {
+	s := newTestStore(t)
+	seedReplacement(t, s)
+	b := s.writeBranch
+	if err := s.db.Update(func(txn *badger.Txn) error {
+		for _, id := range []string{"out", "in"} {
+			if err := txn.Delete(edgeKey(b, id)); err != nil {
+				return err
+			}
+		}
+		return txn.Set(fileIndexKey(prefixOwner, b, "a.go", "gone"), nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ns := []*graph.Node{{ID: "old", Type: graph.NodeFunction, FilePath: "a.go"}}
+	if err := replace(t, s, "a.go", ns, nil); err != nil {
+		t.Fatalf("replace over stale index rows: %v", err)
+	}
+	if err := s.db.View(func(txn *badger.Txn) error {
+		for _, key := range [][]byte{
+			indexEdgeKey(b, "old", graph.EdgeCalls, "out"),
+			indexReverseEdgeKey(b, "old", graph.EdgeCalls, "in"),
+			fileIndexKey(prefixOwner, b, "a.go", "gone"),
+		} {
+			if _, err := txn.Get(key); !errors.Is(err, badger.ErrKeyNotFound) {
+				t.Errorf("stale row remains: %q (%v)", key, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

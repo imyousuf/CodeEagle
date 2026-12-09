@@ -160,7 +160,10 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 			visit(fileIndexKey(prefixOwner, b, owner, e.ID))
 		}
 	}
-	edgeIDs := make(map[string]bool)
+	// edgeIDs maps each edge to the index rows that led to it. An index
+	// written by older code can hold a row whose edge is gone; that row is
+	// deleted rather than failing the publication.
+	edgeIDs := make(map[string][][]byte)
 	if err := removeFileEntries(txn, b, path, "", del); err != nil {
 		return nil, err
 	}
@@ -169,7 +172,7 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		return nil, err
 	}
 	for _, id := range owned {
-		edgeIDs[id] = true
+		edgeIDs[id] = append(edgeIDs[id], fileIndexKey(prefixOwner, b, path, id))
 	}
 	ids, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefixIdxFile, b, path)))
 	if err != nil {
@@ -189,17 +192,19 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		nodeIndexes(n, del)
 		del(nodeKey(b, id))
 		for _, prefix := range []string{prefixIdxEdge, prefixIdxReverseEdge} {
-			es, err := scanIndexPrefix(txn, []byte(fmt.Sprintf("%s%s:%s:", prefix, b, id)))
-			if err != nil {
-				return nil, err
-			}
-			for _, eid := range es {
-				edgeIDs[eid] = true
+			for _, row := range scanIndexRows(txn, []byte(fmt.Sprintf("%s%s:%s:", prefix, b, id))) {
+				edgeIDs[row.id] = append(edgeIDs[row.id], row.key)
 			}
 		}
 	}
-	for id := range edgeIDs {
+	for id, rows := range edgeIDs {
 		e, err := getEdgeInTxn(txn, b, id)
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			for _, k := range rows {
+				del(k)
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -266,7 +271,7 @@ func (s *BranchStore) fileMutations(ctx context.Context, txn *badger.Txn, path s
 		if err != nil {
 			return nil, fmt.Errorf("marshal edge %s: %w", e.ID, err)
 		}
-		if !edgeIDs[e.ID] {
+		if _, seen := edgeIDs[e.ID]; !seen {
 			old, err := getEdgeInTxn(txn, b, e.ID)
 			if err == nil {
 				edgeIndexes(old, del)
