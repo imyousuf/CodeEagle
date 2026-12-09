@@ -1,4 +1,6 @@
-// Package timings measures the sequential wall-time phases of RunSync.
+// Package timings measures wall-time phases of CodeEagle commands.
+// Sync phases feed RunSync. Query phases feed rag and where, and a timings
+// line is printed only when Enabled is true.
 package timings
 
 import (
