@@ -43,11 +43,11 @@ func TestMainBuildUsesCommittedBytesAndCache(t *testing.T) {
 	if n := idx.Node(file); n == nil || n.DocComment != string(original) {
 		t.Fatalf("committed bytes missing: %+v", n)
 	}
-	calls := p.calls
+	calls := p.calls.Load()
 	if _, err := b.Main(ctx, repo.Dir, "main", repo.MainCommit); err != nil {
 		t.Fatal(err)
 	}
-	if p.calls != calls {
+	if p.calls.Load() != calls {
 		t.Fatal("warm main build reparsed blobs")
 	}
 }

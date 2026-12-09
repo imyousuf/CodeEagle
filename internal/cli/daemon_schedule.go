@@ -26,6 +26,64 @@ import (
 type captureKey struct{}
 type backgroundCapture struct{ result daemon.JobResult }
 type backgroundWork = daemon.BackgroundWork
+type lazyFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// acquireLazyView builds missing sparse layers for a brand-new worktree or
+// branch immediately without paying the scheduler's 300ms file-watch settle
+// window. Concurrent readers for the same view share a single build.
+func (o *daemonOwner) acquireLazyView(ctx context.Context, view string, cfg *config.Config, branch string) error {
+	o.lazyMu.Lock()
+	if f := o.lazyFlights[view]; f != nil {
+		o.lazyMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-f.done:
+			return f.err
+		}
+	}
+	if o.lazyFlights == nil {
+		o.lazyFlights = map[string]*lazyFlight{}
+	}
+	f := &lazyFlight{done: make(chan struct{})}
+	o.lazyFlights[view] = f
+	o.lazyMu.Unlock()
+
+	run := func() error {
+		o.write.Lock()
+		defer o.write.Unlock()
+		syncCtx := context.WithoutCancel(ctx)
+		syncCtx = context.WithValue(syncCtx, layerBranchKey{}, branch)
+		needed, err := needsLayerRead(syncCtx, o.graph, cfg)
+		if err != nil || !needed {
+			return err
+		}
+		capture := &backgroundCapture{}
+		syncCtx = context.WithValue(context.WithValue(syncCtx, daemonOwnerKey{}, o), captureKey{}, capture)
+		syncCtx = context.WithValue(syncCtx, commandConfigKey{}, cfg)
+		if o.index != nil {
+			return o.index(syncCtx, cfg, nil)
+		}
+		log := func(string, ...any) {}
+		return RunSync(syncCtx, cfg, repoPaths(cfg), false, false, log, log)
+	}
+	go func() {
+		f.err = run()
+		o.lazyMu.Lock()
+		delete(o.lazyFlights, view)
+		o.lazyMu.Unlock()
+		close(f.done)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-f.done:
+		return f.err
+	}
+}
 
 func isSymbolOperation(operation string) bool {
 	return operation == "callers" || operation == "refs" || operation == "find_symbol" || operation == "impls"
@@ -157,13 +215,18 @@ func (o *daemonOwner) handle(ctx context.Context, r daemon.Request) (daemon.Resp
 	}
 	timer.Start("acquire")
 	lazy := false
+	mainReady := false
 	if !write && r.Operation != "wait" && r.Operation != "summarize" {
-		lazy, err = needsLayerRead(ctx, o.graph, cfg)
+		lazy, mainReady, err = needsLayerReadState(ctx, o.graph, cfg)
 		if err != nil {
 			return daemon.Response{}, err
 		}
 	}
-	if write || r.Fresh || lazy {
+	if !write && !r.Fresh && lazy && mainReady {
+		if err = o.acquireLazyView(ctx, view, cfg, r.Branch); err != nil {
+			return daemon.Response{}, err
+		}
+	} else if write || r.Fresh || lazy {
 		job := r
 		job.Fresh = false
 		if !write {

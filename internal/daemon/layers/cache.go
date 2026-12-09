@@ -3,7 +3,10 @@ package layers
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
 	model "github.com/imyousuf/CodeEagle/internal/layers"
@@ -41,13 +44,21 @@ func (c *Cache) Get(ctx context.Context, scope string) (*model.Index, error) {
 	if index != nil && index.Metadata() == meta {
 		return index, nil
 	}
+	timingsOn := os.Getenv("CODEEAGLE_TIMINGS") == "1"
+	started := time.Now()
 	m, err := c.store.Load(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
+	loadDur := time.Since(started)
+	buildStart := time.Now()
 	index, err = model.BuildIndex(ctx, c.parsed, m)
 	if err != nil {
 		return nil, err
+	}
+	if timingsOn {
+		fmt.Fprintf(os.Stderr, "layer view_index scope=%s files=%d load=%dms build=%dms total=%dms\n",
+			scope, len(m.Files), loadDur.Milliseconds(), time.Since(buildStart).Milliseconds(), time.Since(started).Milliseconds())
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

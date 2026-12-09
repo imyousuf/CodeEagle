@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/dgraph-io/badger/v4"
+	"os"
 	"strings"
 	"time"
 )
@@ -111,6 +112,8 @@ func (s *Store) LoadRepository(ctx context.Context, scope, repo string) (Manifes
 // not the shared scope generation: another repository's publication cannot
 // invalidate this repository's prepared diff. Both revisions bump atomically.
 func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint64) (Manifest, error) {
+	timingsOn := os.Getenv("CODEEAGLE_TIMINGS") == "1"
+	started := time.Now()
 	if m.ParentScope != "" {
 		if err := validScope(m.ParentScope); err != nil {
 			return Manifest{}, err
@@ -127,6 +130,11 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 	}
 	values := map[string][]byte{}
 	files := map[string]File{}
+	type cacheCheck struct {
+		path string
+		key  []byte
+	}
+	checks := make([]cacheCheck, 0, len(m.Files))
 	for p, f := range m.Files {
 		if p == "" || strings.ContainsRune(p, 0) {
 			return Manifest{}, errors.New("invalid manifest path")
@@ -140,14 +148,11 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 				return Manifest{}, errors.New("tombstone carries cache identity")
 			}
 		} else {
-			if _, err := CacheKey(m.Metadata, p, f).Bytes(); err != nil {
+			keyBytes, err := CacheKey(m.Metadata, p, f).Bytes()
+			if err != nil {
 				return Manifest{}, err
 			}
-			if _, hit, err := s.backend.Cache().Get(ctx, CacheKey(m.Metadata, p, f)); err != nil {
-				return Manifest{}, err
-			} else if !hit {
-				return Manifest{}, fmt.Errorf("missing parse artifact for %q", p)
-			}
+			checks = append(checks, cacheCheck{path: p, key: keyBytes})
 		}
 		data, err := encode(f)
 		if err != nil {
@@ -156,6 +161,25 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 		values[p] = data
 		files[p] = f
 	}
+	if len(checks) > 0 {
+		if err := s.backend.Read(ctx, func(txn *badger.Txn) error {
+			for _, check := range checks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, err := txn.Get(check.key); errors.Is(err, badger.ErrKeyNotFound) {
+					return fmt.Errorf("missing parse artifact for %q", check.path)
+				} else if err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return Manifest{}, err
+		}
+	}
+	validateDur := time.Since(started)
+	publishStart := time.Now()
 	prior, resumed, err := s.settle(ctx, m.Scope)
 	if err != nil {
 		return Manifest{}, err
@@ -287,6 +311,10 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 	})
 	if err != nil {
 		return Manifest{}, err
+	}
+	if timingsOn {
+		fmt.Fprintf(os.Stderr, "layer publish scope=%s files=%d validate=%dms publish=%dms total=%dms\n",
+			m.Scope, len(files), validateDur.Milliseconds(), time.Since(publishStart).Milliseconds(), time.Since(started).Milliseconds())
 	}
 	return Manifest{Metadata: published, Files: files}, nil
 }

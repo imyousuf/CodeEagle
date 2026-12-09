@@ -20,15 +20,28 @@ type Index struct {
 	sources       map[string][]string
 	fileNodes     map[string][]*graph.Node
 	edges         map[string][]*graph.Edge
+	implements    map[string][]*graph.Edge
 	symbols, refs map[string][]parsecache.Binding
+	fileRefs      map[string][]parsecache.Binding
 	types         map[graph.NodeType][]string
 	tokens        map[string][]string
 }
 
 func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Index, error) {
-	i := &Index{meta: m.Metadata, files: map[string]File{}, nodes: map[string]*graph.Node{}, edges: map[string][]*graph.Edge{}, symbols: map[string][]parsecache.Binding{}, refs: map[string][]parsecache.Binding{}, types: map[graph.NodeType][]string{}, tokens: map[string][]string{}}
-	i.sources = map[string][]string{}
-	i.fileNodes = map[string][]*graph.Node{}
+	i := &Index{
+		meta:       m.Metadata,
+		files:      map[string]File{},
+		nodes:      map[string]*graph.Node{},
+		sources:    map[string][]string{},
+		fileNodes:  map[string][]*graph.Node{},
+		edges:      map[string][]*graph.Edge{},
+		implements: map[string][]*graph.Edge{},
+		symbols:    map[string][]parsecache.Binding{},
+		refs:       map[string][]parsecache.Binding{},
+		fileRefs:   map[string][]parsecache.Binding{},
+		types:      map[graph.NodeType][]string{},
+		tokens:     map[string][]string{},
+	}
 	paths := make([]string, 0, len(m.Files))
 	for p := range m.Files {
 		paths = append(paths, p)
@@ -69,12 +82,16 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 				return nil, fmt.Errorf("nil cached edge: %s", p)
 			}
 			i.edges[p] = append(i.edges[p], edge)
+			if edge.Type == graph.EdgeImplements {
+				i.implements[edge.TargetID] = append(i.implements[edge.TargetID], edge)
+			}
 		}
 		for _, s := range e.Symbols {
 			i.symbols[s.Name] = append(i.symbols[s.Name], s)
 		}
 		for _, r := range e.References {
 			i.refs[r.Name] = append(i.refs[r.Name], r)
+			i.fileRefs[r.FilePath] = append(i.fileRefs[r.FilePath], r)
 		}
 		for id, tokens := range e.Tokens {
 			for _, token := range tokens {
@@ -158,6 +175,22 @@ func (i *Index) Symbols(name string) []parsecache.Binding {
 }
 func (i *Index) References(name string) []parsecache.Binding {
 	return append([]parsecache.Binding(nil), i.refs[name]...)
+}
+
+// FileReferences returns persisted reference bindings emitted for a single file.
+func (i *Index) FileReferences(path string) []parsecache.Binding {
+	return append([]parsecache.Binding(nil), i.fileRefs[path]...)
+}
+
+// Implements returns parser-local Implements edges targeting targetID.
+func (i *Index) Implements(targetID string) []*graph.Edge {
+	out := make([]*graph.Edge, 0, len(i.implements[targetID]))
+	for _, e := range i.implements[targetID] {
+		copy := *e
+		copy.Properties = maps.Clone(e.Properties)
+		out = append(out, &copy)
+	}
+	return out
 }
 
 // ReferenceBindings returns persisted evidence even when a consumer has

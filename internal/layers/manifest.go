@@ -152,6 +152,11 @@ func (s *Store) Replace(ctx context.Context, m Manifest, expected uint64) (Manif
 		return Manifest{}, errors.New("invalid repository identity")
 	}
 	values := map[string][]byte{}
+	type cacheCheck struct {
+		path string
+		key  []byte
+	}
+	checks := make([]cacheCheck, 0, len(m.Files))
 	for path, f := range m.Files {
 		if path == "" || strings.ContainsRune(path, 0) {
 			return Manifest{}, errors.New("invalid manifest path")
@@ -161,20 +166,34 @@ func (s *Store) Replace(ctx context.Context, m Manifest, expected uint64) (Manif
 				return Manifest{}, errors.New("tombstone carries cache identity")
 			}
 		} else {
-			if _, err := CacheKey(m.Metadata, path, f).Bytes(); err != nil {
+			keyBytes, err := CacheKey(m.Metadata, path, f).Bytes()
+			if err != nil {
 				return Manifest{}, err
 			}
-			if _, hit, err := s.backend.Cache().Get(ctx, CacheKey(m.Metadata, path, f)); err != nil {
-				return Manifest{}, err
-			} else if !hit {
-				return Manifest{}, fmt.Errorf("missing parse artifact for %q", path)
-			}
+			checks = append(checks, cacheCheck{path: path, key: keyBytes})
 		}
 		value, err := encode(f)
 		if err != nil {
 			return Manifest{}, err
 		}
 		values[path] = value
+	}
+	if len(checks) > 0 {
+		if err := s.backend.Read(ctx, func(txn *badger.Txn) error {
+			for _, check := range checks {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if _, err := txn.Get(check.key); errors.Is(err, badger.ErrKeyNotFound) {
+					return fmt.Errorf("missing parse artifact for %q", check.path)
+				} else if err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return Manifest{}, err
+		}
 	}
 	prior, resumed, err := s.settle(ctx, m.Scope)
 	if err != nil {

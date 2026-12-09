@@ -8,7 +8,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
@@ -65,6 +68,8 @@ func (b *Builder) Committed(ctx context.Context, root, scope, base, head string)
 	if err := b.validate(scope); err != nil {
 		return Manifest{}, err
 	}
+	timingsOn := os.Getenv("CODEEAGLE_TIMINGS") == "1"
+	started := time.Now()
 	var err error
 	base, err = commit(ctx, root, base)
 	if err != nil {
@@ -79,6 +84,9 @@ func (b *Builder) Committed(ctx context.Context, root, scope, base, head string)
 	if err != nil {
 		return m, err
 	}
+	diffDur := time.Since(started)
+	parseStart := time.Now()
+	var hits, misses int
 	reader, err := gitutil.NewBlobReader(ctx, root)
 	if err != nil {
 		return m, err
@@ -95,6 +103,12 @@ func (b *Builder) Committed(ctx context.Context, root, scope, base, head string)
 			m.Files[old] = File{Deleted: true}
 		}
 	}
+	type parseItem struct {
+		path   string
+		file   File
+		parser parser.Parser
+	}
+	var items []parseItem
 	for _, c := range changes {
 		if err := ctx.Err(); err != nil {
 			return m, err
@@ -107,22 +121,87 @@ func (b *Builder) Committed(ctx context.Context, root, scope, base, head string)
 			m.Files[p] = File{Deleted: true}
 			continue
 		}
-		parser, version, config := b.Select(p)
-		if parser == nil {
+		pInst, version, config := b.Select(p)
+		if pInst == nil {
 			m.Files[p] = File{Deleted: true}
 			continue
 		}
-		f := File{Blob: c.NewOID, ParserVersion: version, ConfigHash: config}
-		if _, _, err := b.Cache.ParseBlob(ctx, CacheKey(m.Metadata, p, f), parser, reader); err != nil {
+		items = append(items, parseItem{
+			path:   p,
+			file:   File{Blob: c.NewOID, ParserVersion: version, ConfigHash: config},
+			parser: pInst,
+		})
+	}
+	type parseOutcome struct {
+		hit bool
+		err error
+	}
+	outcomes := make([]parseOutcome, len(items))
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	if len(items) < 4 || workers <= 1 {
+		for idx, item := range items {
+			if err := ctx.Err(); err != nil {
+				return m, err
+			}
+			_, hit, err := b.Cache.ParseBlob(ctx, CacheKey(m.Metadata, item.path, item.file), item.parser, reader)
+			outcomes[idx] = parseOutcome{hit: hit, err: err}
+			if err != nil && b.Failed == nil {
+				return m, err
+			}
+		}
+	} else {
+		workCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan int, len(items))
+		for idx := range items {
+			jobs <- idx
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if workCtx.Err() != nil {
+						return
+					}
+					item := items[idx]
+					_, hit, err := b.Cache.ParseBlob(workCtx, CacheKey(m.Metadata, item.path, item.file), item.parser, reader)
+					outcomes[idx] = parseOutcome{hit: hit, err: err}
+					if err != nil && b.Failed == nil {
+						cancel()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return m, err
+		}
+	}
+	for idx, item := range items {
+		res := outcomes[idx]
+		if res.err != nil {
 			if b.Failed != nil && ctx.Err() == nil {
-				if prior, ok := b.Failed(p, err); ok {
-					m.Files[p] = prior
+				if prior, ok := b.Failed(item.path, res.err); ok {
+					m.Files[item.path] = prior
 					continue
 				}
 			}
-			return m, err
+			return m, res.err
 		}
-		m.Files[p] = f
+		if res.hit {
+			hits++
+		} else {
+			misses++
+		}
+		m.Files[item.path] = item.file
+	}
+	if timingsOn {
+		fmt.Fprintf(os.Stderr, "layer build committed scope=%s files=%d diff=%dms parse=%dms cache_hits=%d cache_misses=%d total=%dms\n",
+			scope, len(m.Files), diffDur.Milliseconds(), time.Since(parseStart).Milliseconds(), hits, misses, time.Since(started).Milliseconds())
 	}
 	return m, nil
 }
@@ -133,6 +212,8 @@ func (b *Builder) Dirty(ctx context.Context, root, scope, head string) (Manifest
 	if err := b.validate(scope); err != nil {
 		return Manifest{}, err
 	}
+	timingsOn := os.Getenv("CODEEAGLE_TIMINGS") == "1"
+	started := time.Now()
 	var err error
 	head, err = commit(ctx, root, head)
 	if err != nil {
@@ -143,6 +224,17 @@ func (b *Builder) Dirty(ctx context.Context, root, scope, head string) (Manifest
 	if err != nil {
 		return m, err
 	}
+	diffDur := time.Since(started)
+	parseStart := time.Now()
+	var hits, misses int
+	type dirtyItem struct {
+		path    string
+		abs     string
+		parser  parser.Parser
+		version string
+		config  string
+	}
+	var items []dirtyItem
 	seen := map[string]bool{}
 	for _, rel := range append(changed, deleted...) {
 		if seen[rel] {
@@ -172,27 +264,93 @@ func (b *Builder) Dirty(ctx context.Context, root, scope, head string) (Manifest
 			m.Files[p] = File{Deleted: true}
 			continue
 		}
-		parser, version, config := b.Select(p)
-		if parser == nil {
+		pInst, version, config := b.Select(p)
+		if pInst == nil {
 			m.Files[p] = File{Deleted: true}
 			continue
 		}
-		data, err := os.ReadFile(abs)
+		items = append(items, dirtyItem{path: p, abs: abs, parser: pInst, version: version, config: config})
+	}
+	type dirtyOutcome struct {
+		file File
+		hit  bool
+		err  error
+	}
+	outcomes := make([]dirtyOutcome, len(items))
+	parseOne := func(workCtx context.Context, item dirtyItem) dirtyOutcome {
+		data, err := os.ReadFile(item.abs)
 		if err != nil {
-			return m, err
+			return dirtyOutcome{err: err}
 		}
 		hash := fmt.Sprintf("%x", sha256.Sum256(data))
-		f := File{Blob: hash, ParserVersion: version, ConfigHash: config}
-		if _, _, err := b.Cache.Parse(ctx, CacheKey(m.Metadata, p, f), parser, data); err != nil {
+		f := File{Blob: hash, ParserVersion: item.version, ConfigHash: item.config}
+		_, hit, err := b.Cache.Parse(workCtx, CacheKey(m.Metadata, item.path, f), item.parser, data)
+		return dirtyOutcome{file: f, hit: hit, err: err}
+	}
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	if len(items) < 4 || workers <= 1 {
+		for idx, item := range items {
+			if err := ctx.Err(); err != nil {
+				return m, err
+			}
+			res := parseOne(ctx, item)
+			outcomes[idx] = res
+			if res.err != nil && b.Failed == nil {
+				return m, res.err
+			}
+		}
+	} else {
+		workCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan int, len(items))
+		for idx := range items {
+			jobs <- idx
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if workCtx.Err() != nil {
+						return
+					}
+					res := parseOne(workCtx, items[idx])
+					outcomes[idx] = res
+					if res.err != nil && b.Failed == nil {
+						cancel()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return m, err
+		}
+	}
+	for idx, item := range items {
+		res := outcomes[idx]
+		if res.err != nil {
 			if b.Failed != nil && ctx.Err() == nil {
-				if prior, ok := b.Failed(p, err); ok {
-					m.Files[p] = prior
+				if prior, ok := b.Failed(item.path, res.err); ok {
+					m.Files[item.path] = prior
 					continue
 				}
 			}
-			return m, err
+			return m, res.err
 		}
-		m.Files[p] = f
+		if res.hit {
+			hits++
+		} else {
+			misses++
+		}
+		m.Files[item.path] = res.file
+	}
+	if timingsOn {
+		fmt.Fprintf(os.Stderr, "layer build dirty scope=%s files=%d diff=%dms parse=%dms cache_hits=%d cache_misses=%d total=%dms\n",
+			scope, len(m.Files), diffDur.Milliseconds(), time.Since(parseStart).Milliseconds(), hits, misses, time.Since(started).Milliseconds())
 	}
 	return m, nil
 }

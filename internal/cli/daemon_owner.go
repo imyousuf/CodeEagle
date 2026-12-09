@@ -33,6 +33,8 @@ type daemonOwner struct {
 	server        *daemon.Server
 	scheduler     *daemon.Scheduler
 	write         sync.Mutex
+	lazyMu        sync.Mutex
+	lazyFlights   map[string]*lazyFlight
 	maintenance   layerMaintenance
 	close         sync.Once
 	// Set before Serve: RunSync and request-level command adapters are wired
@@ -195,7 +197,11 @@ func (o *daemonOwner) handlePreparedOperation(ctx context.Context, r daemon.Requ
 			return result, err
 		}
 		request.Method = r.Operation
-		symbols, e := search.Symbols(ctx, store, request)
+		symCtx := ctx
+		if r.Operation == "callers" {
+			symCtx = embedded.WithIncomingCallsOnly(ctx)
+		}
+		symbols, e := search.Symbols(symCtx, store, request)
 		if e != nil {
 			return result, e
 		}

@@ -24,35 +24,41 @@ func selectedLayerBranch(ctx context.Context) string {
 }
 
 func needsLayerRead(ctx context.Context, s *embedded.BranchStore, cfg *config.Config) (bool, error) {
+	needed, _, err := needsLayerReadState(ctx, s, cfg)
+	return needed, err
+}
+
+func needsLayerReadState(ctx context.Context, s *embedded.BranchStore, cfg *config.Config) (needed bool, mainReady bool, err error) {
 	paths := repoPaths(cfg)
 	paths, _ = splitLayerRoots(paths)
 	if !layerSyncEnabled(paths) {
-		return false, nil
+		return false, false, nil
 	}
 	selected := selectedLayerBranch(ctx)
 	if err := validateLayerBranch(selected); err != nil {
-		return false, err
+		return false, false, err
 	}
 	store := layers.NewStore(s.LayerStorage())
+	mainReady = true
 	for _, root := range paths {
 		id, err := gitutil.ResolveIdentity(root)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		main, err := store.MainState(ctx, id.RepositoryID)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		prefix := ""
 		if len(repoPaths(cfg)) > 1 {
 			mainRoot, err := gitutil.MainWorktreeRoot(root)
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			prefix = filepath.Base(mainRoot)
 		}
 		if main.HeadCommit == "" || main.PathPrefix != prefix {
-			return true, nil
+			return true, false, nil
 		}
 		scope := id.CommittedScope()
 		if selected != "" {
@@ -61,23 +67,23 @@ func needsLayerRead(ctx context.Context, s *embedded.BranchStore, cfg *config.Co
 		if scope != main.Scope {
 			meta, err := store.RepositoryState(ctx, scope, id.RepositoryID)
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			if meta.Generation == 0 || meta.PathPrefix != prefix {
-				return true, nil
+				needed = true
 			}
 		}
 		if selected == "" {
 			meta, err := store.RepositoryState(ctx, id.DirtyScope(), id.RepositoryID)
 			if err != nil {
-				return false, err
+				return false, false, err
 			}
 			if meta.Generation == 0 || meta.PathPrefix != prefix || meta.ParentScope != scope {
-				return true, nil
+				needed = true
 			}
 		}
 	}
-	return false, nil
+	return needed, mainReady, nil
 }
 func validateLayerBranch(branch string) error {
 	if strings.HasPrefix(branch, "@") || strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, ":\x00") {

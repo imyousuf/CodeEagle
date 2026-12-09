@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,12 +16,12 @@ import (
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
-type countingParser struct{ calls int }
+type countingParser struct{ calls atomic.Int64 }
 
 func (*countingParser) Language() parser.Language { return parser.LangGo }
 func (*countingParser) Extensions() []string      { return []string{".go"} }
 func (p *countingParser) ParseFile(path string, content []byte) (*parser.ParseResult, error) {
-	p.calls++
+	p.calls.Add(1)
 	return &parser.ParseResult{FilePath: path, Nodes: []*graph.Node{{ID: path, FilePath: path, Type: graph.NodeFunction, Name: "Symbol", QualifiedName: "pkg::Symbol", DocComment: string(content), Properties: map[string]string{"unresolved_calls": "pkg::Target"}}}}, nil
 }
 func TestCacheHitBranchBuildAndTimings(t *testing.T) {
@@ -48,10 +49,10 @@ func TestCacheHitBranchBuildAndTimings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(m.Files) != size || p.calls != size {
-				t.Fatalf("files=%d calls=%d", len(m.Files), p.calls)
+			if len(m.Files) != size || p.calls.Load() != int64(size) {
+				t.Fatalf("files=%d calls=%d", len(m.Files), p.calls.Load())
 			}
-			before := p.calls
+			before := p.calls.Load()
 			start := time.Now()
 			m, err = b.Committed(ctx, repo.Dir, "new-branch", repo.MainCommit, branch)
 			if err != nil {
@@ -66,7 +67,7 @@ func TestCacheHitBranchBuildAndTimings(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("warm diff + manifest publication + index: paths=%d elapsed=%s", size, time.Since(start))
-			if p.calls != before {
+			if p.calls.Load() != before {
 				t.Fatal("cache-hit branch parsed again")
 			}
 			if len(index.Symbols("pkg::Symbol")) != size || len(index.References("pkg::Target")) != size || len(index.ByType(graph.NodeFunction)) != size {
@@ -120,11 +121,11 @@ func TestDirtyLayerUsesContentHash(t *testing.T) {
 	if dirty.Files["new.go"].Blob == "" {
 		t.Fatal("untracked file missing")
 	}
-	calls := p.calls
+	calls := p.calls.Load()
 	if _, err := b.Dirty(ctx, repo.Dir, "@w/repo/root", repo.MainCommit); err != nil {
 		t.Fatal(err)
 	}
-	if p.calls != calls {
+	if p.calls.Load() != calls {
 		t.Fatal("unchanged dirty file reparsed")
 	}
 }
@@ -157,8 +158,8 @@ func TestCommittedDeletesAndRenames(t *testing.T) {
 			deleted++
 		}
 	}
-	if len(m.Files) != 5 || deleted != 2 || p.calls != 3 || m.HeadCommit == branch {
-		t.Fatalf("bad diff manifest: %+v parses %d", m, p.calls)
+	if len(m.Files) != 5 || deleted != 2 || p.calls.Load() != 3 || m.HeadCommit == branch {
+		t.Fatalf("bad diff manifest: %+v parses %d", m, p.calls.Load())
 	}
 	store := layers.NewStore(bk)
 	published, err := store.Replace(ctx, m, 0)
