@@ -269,6 +269,7 @@ func TestLanguageAndFilenames(t *testing.T) {
 		"setup.py":         true,
 		"package.json":     true,
 		"go.mod":           true,
+		"tsconfig.json":    true,
 	}
 	if len(filenames) != len(expected) {
 		t.Errorf("Filenames() has %d entries, want %d", len(filenames), len(expected))

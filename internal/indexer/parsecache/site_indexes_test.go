@@ -107,7 +107,11 @@ func TestClassifiedUpgradeReparsesOnlyGoAtUnchangedHEAD(t *testing.T) {
 		if !ok {
 			return nil, "", ""
 		}
-		return p, string(p.Language()) + "/classified-v1", "cfg"
+		version := parser.ClassifiedVersion(p.Language())
+		if p.Language() == parser.LangGo {
+			version = "go/classified-v1"
+		}
+		return p, version, "cfg"
 	}}
 	legacy, err := builder.Main(ctx, repo.Dir, "main", "HEAD")
 	if err != nil {
@@ -141,7 +145,7 @@ func TestClassifiedUpgradeReparsesOnlyGoAtUnchangedHEAD(t *testing.T) {
 				t.Fatalf("Go not upgraded: %+v", f)
 			}
 		case ".py":
-			if f.ParserVersion != "python/classified-v1" {
+			if f.ParserVersion != "python/classified-v4" {
 				t.Fatalf("Python version changed: %+v", f)
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	sitter "github.com/smacker/go-tree-sitter"
+	tsxgrammar "github.com/smacker/go-tree-sitter/typescript/tsx"
 	tsgrammar "github.com/smacker/go-tree-sitter/typescript/typescript"
 
 	"github.com/imyousuf/CodeEagle/internal/parser"
@@ -31,7 +32,11 @@ func (p *TypeScriptParser) Extensions() []string {
 
 func (p *TypeScriptParser) ParseFile(filePath string, content []byte) (*parser.ParseResult, error) {
 	lang := tsgrammar.GetLanguage()
+	if strings.EqualFold(filepath.Ext(filePath), ".tsx") {
+		lang = tsxgrammar.GetLanguage()
+	}
 	psr := sitter.NewParser()
+	defer psr.Close()
 	psr.SetLanguage(lang)
 
 	tree, err := psr.ParseCtx(context.Background(), nil, content)
@@ -48,10 +53,11 @@ func (p *TypeScriptParser) ParseFile(filePath string, content []byte) (*parser.P
 	e.extract()
 
 	return &parser.ParseResult{
-		Nodes:    e.nodes,
-		Edges:    e.edges,
-		FilePath: filePath,
-		Language: parser.LangTypeScript,
+		CallSites: append(e.callEvidence(), parser.CallSite{Kind: parser.CatalogBinding, Name: parser.ModuleCatalog, CallerID: e.moduleNodeID}),
+		Nodes:     e.nodes,
+		Edges:     e.edges,
+		FilePath:  filePath,
+		Language:  parser.LangTypeScript,
 	}, nil
 }
 

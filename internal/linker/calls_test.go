@@ -2,10 +2,126 @@ package linker
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
+	"github.com/imyousuf/CodeEagle/internal/parser/manifest"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
+
+func TestScriptModuleResolution(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	var nodes []*graph.Node
+	for _, file := range []string{"a/lib.py", "b/lib.py", "a/pkg/lib.py", "web/src/lib.ts", "web/nested/local/lib.tsx", "web/src/components/index.tsx", "web/src/plain.js"} {
+		lang := "typescript"
+		if len(file) > 3 && file[len(file)-3:] == ".py" {
+			lang = "python"
+		}
+		nodes = append(nodes, &graph.Node{ID: file, Type: graph.NodeModule, Name: file, FilePath: file, Language: lang})
+	}
+	for _, file := range []string{"a/setup.py", "b/requirements-dev.txt"} {
+		nodes = append(nodes, &graph.Node{ID: file, Type: graph.NodeFile, FilePath: file})
+	}
+	nodes = append(nodes,
+		&graph.Node{ID: "web-config", Type: manifest.NodeTSConfig, FilePath: "web/tsconfig.json", Properties: map[string]string{"base_url": ".", "paths": `{"@/*":["src/*"]}`}},
+		&graph.Node{ID: "nested-config", Type: manifest.NodeTSConfig, FilePath: "web/nested/tsconfig.json", Properties: map[string]string{"base_url": "local", "paths": `{"@/*":["*"]}`}},
+	)
+	addNodes(t, store, nodes...)
+	g := newScriptRelations(ctx, store, nodes)
+	for _, tt := range []struct {
+		file, spec string
+		python     bool
+		want       []string
+	}{
+		{"a/pkg/client.py", ".lib", true, []string{"a/pkg/lib.py"}},
+		{"a/pkg/client.py", "..lib", true, []string{"a/lib.py"}},
+		{"a/pkg/client.py", "lib", true, []string{"a/lib.py"}},
+		{"loose/client.py", "lib", true, []string{"a/lib.py", "b/lib.py"}},
+		{"web/src/app.tsx", "@/lib", false, []string{"web/src/lib.ts"}},
+		{"web/nested/app.tsx", "@/lib", false, []string{"web/nested/local/lib.tsx"}},
+		{"web/src/app.tsx", "./lib.js", false, []string{"web/src/lib.ts"}},
+		{"web/src/app.tsx", "./components", false, []string{"web/src/components/index.tsx"}},
+		{"web/src/app.tsx", "./plain", false, []string{"web/src/plain.js"}},
+		{"web/src/app.tsx", "external-package", false, nil},
+	} {
+		t.Run(tt.file+"/"+tt.spec, func(t *testing.T) {
+			resolve := g.tsModules
+			if tt.python {
+				resolve = g.pythonModules
+			}
+			got, err := resolve(tt.file, tt.spec)
+			if err != nil || !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("modules = %v, %v; want %v", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPythonNestedServiceModuleIndex(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	nodes := []*graph.Node{
+		{ID: "root", Type: graph.NodeService, FilePath: "pyproject.toml", Properties: map[string]string{"ecosystem": "python"}},
+		{ID: "nested", Type: graph.NodeService, FilePath: "src/pyproject.toml", Properties: map[string]string{"ecosystem": "python"}},
+		{ID: "lib", Type: graph.NodeModule, FilePath: "src/lib.py", Language: "python"},
+	}
+	addNodes(t, store, nodes...)
+	g := newScriptRelations(ctx, store, nodes)
+	for _, tt := range []struct{ file, module string }{
+		{"main.py", "src.lib"}, // enclosing root's dotted import
+		{"main.py", "lib"},     // enclosing root's src layout
+		{"src/main.py", "lib"}, // nested service's own module
+		{"other/main.py", "lib"},
+	} {
+		got, err := g.pythonModules(tt.file, tt.module)
+		if err != nil || !reflect.DeepEqual(got, []string{"src/lib.py"}) {
+			t.Fatalf("%s %s = %v, %v", tt.file, tt.module, got, err)
+		}
+	}
+}
+
+func TestScriptModuleIndexIncludesUnloadedJavaScript(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	caller := &graph.Node{ID: "caller", Type: graph.NodeFunction, Name: "run", FilePath: "web/app.ts", Language: "typescript"}
+	module := &graph.Node{ID: "js", Type: graph.NodeModule, FilePath: "web/lib.js", Language: "javascript"}
+	target := &graph.Node{ID: "target", Type: graph.NodeFunction, Name: "target", FilePath: "web/lib.js", Language: "javascript", Exported: true}
+	addNodes(t, store, caller, module, target)
+	es, err := resolveScriptSites(ctx, store, []*graph.Node{caller}, []FileIndexEntry{{FilePath: caller.FilePath, NodeID: caller.ID, Kind: "call", Name: "target", QualKind: "import", ImportPath: "./lib", Line: 3}})
+	if err != nil || len(es) != 1 || es[0].TargetID != target.ID {
+		t.Fatalf("JS import edges=%+v err=%v", es, err)
+	}
+}
+
+func TestPythonForeignModuleCandidatesStayLowConfidence(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	nodes := []*graph.Node{
+		{ID: "a", Type: graph.NodeService, FilePath: "a/pyproject.toml", Properties: map[string]string{"ecosystem": "python"}},
+		{ID: "b", Type: graph.NodeService, FilePath: "b/pyproject.toml", Properties: map[string]string{"ecosystem": "python"}},
+		{ID: "module", Type: graph.NodeModule, FilePath: "b/remote.py", Language: "python"},
+		{ID: "target", Type: graph.NodeFunction, Name: "send", FilePath: "b/remote.py", Language: "python"},
+	}
+	for _, tt := range []struct{ file, confidence string }{
+		{"a/client.py", "low"},
+		{"loose/client.py", "low"},
+		{"b/client.py", "static"},
+	} {
+		t.Run(tt.file, func(t *testing.T) {
+			caller := &graph.Node{ID: tt.file, Type: graph.NodeFunction, Name: "run", FilePath: tt.file, Language: "python"}
+			all := append(append([]*graph.Node{}, nodes...), caller)
+			addNodes(t, store, all...)
+			es, err := resolveScriptSites(ctx, store, all, []FileIndexEntry{{NodeID: caller.ID, FilePath: caller.FilePath, Kind: "call", Name: "send", ImportPath: "remote", QualKind: "import", Line: 3}})
+			if err != nil || len(es) != 1 {
+				t.Fatalf("edges=%+v err=%v", es, err)
+			}
+			if es[0].TargetID != "target" || es[0].Properties["confidence"] != tt.confidence {
+				t.Fatalf("foreign module evidence: %+v", es[0])
+			}
+		})
+	}
+}
 
 func TestLinkCalls_CrossFileResolution(t *testing.T) {
 	store := newTestStore(t)

@@ -39,6 +39,8 @@ func (p *PythonParser) ParseFile(filePath string, content []byte) (*parser.Parse
 	if err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", filePath, err)
 	}
+	defer tree.Close()
+	defer sitterParser.Close()
 
 	e := &extractor{
 		filePath: filePath,
@@ -48,10 +50,11 @@ func (p *PythonParser) ParseFile(filePath string, content []byte) (*parser.Parse
 	e.extract()
 
 	return &parser.ParseResult{
-		Nodes:    e.nodes,
-		Edges:    e.edges,
-		FilePath: filePath,
-		Language: parser.LangPython,
+		CallSites: append(e.callEvidence(), parser.CallSite{Kind: parser.CatalogBinding, Name: parser.ModuleCatalog, CallerID: e.moduleNodeID}),
+		Nodes:     e.nodes,
+		Edges:     e.edges,
+		FilePath:  filePath,
+		Language:  parser.LangPython,
 	}, nil
 }
 
@@ -489,7 +492,9 @@ func (e *extractor) extractFunction(node *sitter.Node, parentID, className strin
 		return ""
 	}
 
-	startLine := int(outerNode.StartPoint().Row) + 1
+	// Symbol locations point at the declaration. Decorators remain recorded
+	// as metadata, but are evaluated outside the function's body/range.
+	startLine := int(node.StartPoint().Row) + 1
 	endLine := int(outerNode.EndPoint().Row) + 1
 	exported := isExported(name)
 

@@ -2,9 +2,12 @@ package linker
 
 import (
 	"context"
-	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"sort"
 	"strings"
+
+	"github.com/imyousuf/CodeEagle/internal/parser"
+	"github.com/imyousuf/CodeEagle/internal/parser/manifest"
+	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
 type symbolReader interface {
@@ -16,12 +19,64 @@ type symbolReader interface {
 // symbols. Broad tables are loaded only for rules that need them (HTTP routes,
 // service aggregates and manifest normalization).
 func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.Node, error) {
+	// Lazy layer callers also use ResolveFiles, through P2's filtered store.
+	// Keep a Python/TS source closure on the same targeted path as CLI reads;
+	// otherwise the materializer's service/module type scans leak back into
+	// branch queries even though Symbols itself is now targeted.
+	scriptsOnly := len(paths) > 0
+	for _, p := range paths {
+		if !strings.HasSuffix(p, ".py") && !strings.HasSuffix(p, ".ts") && !strings.HasSuffix(p, ".tsx") {
+			scriptsOnly = false
+			break
+		}
+	}
+	if scriptsOnly {
+		q := NewReferenceResolver(ctx, r.base)
+		if err := q.catalogs(); err != nil {
+			return nil, err
+		}
+		for _, file := range paths {
+			if _, err := q.QueryNodes(ctx, graph.NodeFilter{FilePath: file}); err != nil {
+				return nil, err
+			}
+			if err := q.prepareDirectory(file); err != nil {
+				return nil, err
+			}
+			refs, err := q.FileReferences(ctx, file)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range refs {
+				if ref.Kind != "call" && ref.Kind != "jsx" {
+					continue
+				}
+				for _, name := range []string{ref.Name, ref.RecvType} {
+					if _, err := q.candidates(name); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		q.scripts.files = q.files
+		q.scripts.refs = q.refs
+		r.scripts = q.scripts
+		nodes, err := q.scripts.loadTargets(paths)
+		sort.Slice(nodes, func(i, j int) bool {
+			if nodes[i].FilePath != nodes[j].FilePath {
+				return nodes[i].FilePath < nodes[j].FilePath
+			}
+			return nodes[i].ID < nodes[j].ID
+		})
+		return nodes, err
+	}
 	index, ok := r.base.(symbolReader)
 	if !ok {
 		return r.base.QueryNodes(ctx, graph.NodeFilter{})
 	}
 	found := map[string]*graph.Node{}
 	files := map[string]bool{}
+	fileNodes := map[string][]*graph.Node{}
+	fileRefs := map[string][]FileIndexEntry{}
 	names := map[string]bool{}
 	constructors := map[string]bool{}
 	addFile := func(path string) error {
@@ -33,6 +88,7 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 		for _, n := range ns {
 			found[n.ID] = n
 		}
+		fileNodes[path] = ns
 		return err
 	}
 	services, endpoints, manifests := false, false, false
@@ -44,7 +100,11 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 		if err != nil {
 			return nil, err
 		}
+		fileRefs[path] = refs
 		for _, ref := range refs {
+			if ref.Kind == parser.CatalogBinding {
+				continue
+			}
 			names[ref.Name] = true
 			if ref.RecvType != "" {
 				typ := receiverName(strings.TrimPrefix(ref.RecvType, "ret:"))
@@ -193,6 +253,43 @@ func (r *Resolver) loadTargets(ctx context.Context, paths []string) ([]*graph.No
 			if err := addFile(file); err != nil {
 				return nil, err
 			}
+		}
+	}
+	var scriptPaths []string
+	for _, p := range paths {
+		if strings.HasSuffix(p, ".py") || strings.HasSuffix(p, ".ts") || strings.HasSuffix(p, ".tsx") {
+			scriptPaths = append(scriptPaths, p)
+		}
+	}
+	if len(scriptPaths) > 0 {
+		for _, filter := range []graph.NodeFilter{{Type: manifest.NodeTSConfig}, {Type: graph.NodeService}, {Type: graph.NodeFile, NameMatch: scriptRootMarker}, {Type: graph.NodeDocument, NameMatch: scriptRootMarker}} {
+			ns, err := r.base.QueryNodes(ctx, filter)
+			if err != nil {
+				return nil, err
+			}
+			for _, n := range ns {
+				found[n.ID] = n
+			}
+		}
+		var current []*graph.Node
+		for _, n := range found {
+			current = append(current, n)
+		}
+		g := newScriptRelations(ctx, r.base, current)
+		if err := g.loadModules(); err != nil {
+			return nil, err
+		}
+		// addFile already fetched complete owner files. Reuse them for both
+		// prefetch and call resolution instead of asking a slice store again.
+		g.files = fileNodes
+		g.refs = fileRefs
+		r.scripts = g
+		ns, err := g.loadTargets(scriptPaths)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range ns {
+			found[n.ID] = n
 		}
 	}
 	var out []*graph.Node

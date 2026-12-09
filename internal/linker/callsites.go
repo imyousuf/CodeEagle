@@ -472,22 +472,9 @@ func resolveGoSites(ctx context.Context, store graph.Store, nodes []*graph.Node,
 // ResolveGoReferences resolves call and value/type evidence without publishing
 // edges. A query can reuse this result for all sites in a source file.
 func ResolveGoReferences(ctx context.Context, store graph.Store, file string) ([]*graph.Edge, error) {
-	r, e := NewResolver(ctx, store)
-	if e != nil {
-		return nil, e
-	}
-	nodes, e := r.loadTargets(ctx, []string{file})
-	if e != nil {
-		return nil, e
-	}
-	reader, ok := store.(referenceReader)
-	if !ok {
-		return nil, nil
-	}
-	refs, e := reader.FileReferences(ctx, file)
-	if e != nil {
-		return nil, e
-	}
-	edges, _, e := resolveGoSites(ctx, store, nodes, refs, true)
-	return edges, e
+	return ResolveReferences(ctx, store, file)
+}
+
+func ResolveReferences(ctx context.Context, store graph.Store, file string) ([]*graph.Edge, error) {
+	return NewReferenceResolver(ctx, store).ResolveFile(file)
 }

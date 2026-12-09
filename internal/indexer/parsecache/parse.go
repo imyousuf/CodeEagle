@@ -127,12 +127,29 @@ func CallSiteBindings(path string, sites []parser.CallSite) []Binding {
 		return nil
 	}
 	out := make([]Binding, 0, len(sites))
+	aliases := map[string]bool{}
+	for _, site := range sites {
+		if site.Kind == "import_binding" && site.Name != "*" && site.Name != site.Qual {
+			aliases[site.Qual+"\x00"+site.ImportPath+"\x00"+site.Name] = true
+		}
+	}
 	for _, site := range sites {
 		kind := "reference"
 		if site.IsCall {
 			kind = "call"
 		}
+		if site.Kind != "" {
+			kind = site.Kind
+		}
 		out = append(out, Binding{Name: site.Name, FilePath: path, NodeID: site.CallerID, Kind: kind, Line: site.Line, Col: site.Col, Qual: site.Qual, QualKind: site.QualKind, ImportPath: site.ImportPath, RecvType: site.RecvType})
+		// Index the written alias as well as the export name. This preserves
+		// name-only evidence for unresolved/default imports without creating
+		// duplicate graph sites (the resolver unions positions per target).
+		if (kind == "call" || kind == "jsx") && site.QualKind == "import" && site.RecvType == "" && aliases[site.Qual+"\x00"+site.ImportPath+"\x00"+site.Name] {
+			alias := out[len(out)-1]
+			alias.Name = site.Qual
+			out = append(out, alias)
+		}
 	}
 	return out
 }

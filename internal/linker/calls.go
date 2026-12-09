@@ -15,6 +15,10 @@ import (
 // looks up those names across all functions in the same package and creates
 // Calls edges for matches.
 func (l *Linker) linkCalls(ctx context.Context) (int, error) {
+	scriptCount, err := l.linkScriptCalls(ctx)
+	if err != nil {
+		return 0, err
+	}
 	goNodes, err := l.store.QueryNodes(ctx, graph.NodeFilter{Language: "go"})
 	if err != nil {
 		return 0, err
@@ -94,7 +98,7 @@ func (l *Linker) linkCalls(ctx context.Context) (int, error) {
 	}
 
 	// Find nodes with unresolved calls and resolve them.
-	linked := len(resolved)
+	linked := len(resolved) + scriptCount
 	for _, caller := range allCallable {
 		if !l.selected(caller) {
 			continue

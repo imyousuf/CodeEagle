@@ -82,7 +82,17 @@ func TestPC2OnlyReparsesLegacyGo(t *testing.T) {
 			}
 		})
 	}
-	if parser.ClassifiedVersion(parser.LangGo) != "go/classified-v2" || parser.ClassifiedVersion(parser.LangPython) != "python/classified-v1" || parser.ClassifiedVersion(parser.LangTypeScript) != "typescript/classified-v1" {
+	if parser.ClassifiedVersion(parser.LangGo) != "go/classified-v2" || parser.ClassifiedVersion(parser.LangPython) != "python/classified-v4" || parser.ClassifiedVersion(parser.LangTypeScript) != "typescript/classified-v3" {
 		t.Fatal("Go bump invalidates unrelated languages")
+	}
+}
+
+func TestJSXKindAndAliasBindings(t *testing.T) {
+	bindings := CallSiteBindings("app.tsx", []parser.CallSite{
+		{Kind: "import_binding", CallerID: "module", Name: "default", Qual: "Comp", ImportPath: "./Comp"},
+		{Kind: "jsx", CallerID: "render", Name: "default", Qual: "Comp", QualKind: "import", ImportPath: "./Comp", Line: 9, Col: 12},
+	})
+	if len(bindings) != 3 || bindings[1].Kind != "jsx" || bindings[2].Name != "Comp" || bindings[2].Line != 9 || bindings[2].Col != 12 {
+		t.Fatalf("lost alias/JSX position: %+v", bindings)
 	}
 }

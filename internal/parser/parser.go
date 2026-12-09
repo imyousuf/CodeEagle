@@ -58,6 +58,7 @@ type ParseResult struct {
 // CallSite preserves syntactic evidence without requiring cross-package type
 // checking. Positions point at the callee identifier, using one-based bytes.
 type CallSite struct {
+	Kind       string // optional: jsx, import_binding, export_binding
 	CallerID   string
 	Name       string
 	Qual       string
@@ -67,6 +68,16 @@ type CallSite struct {
 	Line, Col  int
 	IsCall     bool
 }
+
+// Catalog bindings expose small resolution identities through the reference
+// index. Readers need not decode every graph node of a type to find modules,
+// service roots or tsconfig files. They are metadata, never code references.
+const (
+	ModuleCatalog   = "__codeeagle_modules_v1__"
+	ServiceCatalog  = "__codeeagle_python_services_v1__"
+	TSConfigCatalog = "__codeeagle_tsconfigs_v1__"
+	CatalogBinding  = "resolution_catalog"
+)
 
 // ClassifiedVersion changes only when that language's parser evidence changes.
 // Keeping these identities separate lets a Go upgrade reuse Python/TS blobs.
@@ -79,7 +90,7 @@ func ClassifiedVersion(lang Language) string {
 }
 
 var classifiedVersions = map[Language]string{
-	LangGo: "2", LangPython: "1", LangTypeScript: "1", LangJavaScript: "1", LangJava: "1", LangHTML: "1", LangMarkdown: "1", LangMakefile: "1", LangShell: "1", LangTerraform: "1", LangYAML: "1", LangManifest: "1", LangRust: "1", LangCSharp: "1", LangRuby: "1",
+	LangGo: "2", LangPython: "4", LangTypeScript: "3", LangJavaScript: "1", LangJava: "1", LangHTML: "1", LangMarkdown: "1", LangMakefile: "1", LangShell: "1", LangTerraform: "1", LangYAML: "1", LangManifest: "3", LangRust: "1", LangCSharp: "1", LangRuby: "1",
 }
 
 // ClassifiedVersions returns an owned snapshot for manifest freshness checks.

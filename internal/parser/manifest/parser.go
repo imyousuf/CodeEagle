@@ -30,12 +30,22 @@ func (p *ManifestParser) Extensions() []string {
 }
 
 func (p *ManifestParser) Filenames() []string {
-	return []string{"pyproject.toml", "requirements.txt", "setup.py", "package.json", "go.mod"}
+	return []string{"pyproject.toml", "requirements.txt", "setup.py", "package.json", "go.mod", "tsconfig.json"}
 }
 
 func (p *ManifestParser) ParseFile(filePath string, content []byte) (*parser.ParseResult, error) {
 	base := filepath.Base(filePath)
+	if strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") {
+		return parseRequirementsTxt(filePath, content)
+	}
 	switch base {
+	case "tsconfig.json":
+		return parseTSConfig(filePath, content)
+	case "setup.py":
+		e := &extractor{filePath: filePath, ecosystem: "python"}
+		e.addFileNode()
+		e.addServiceNode(filepath.Base(filepath.Dir(filePath)), "")
+		return e.result(), nil
 	case "pyproject.toml":
 		return parsePyprojectToml(filePath, content)
 	case "requirements.txt":
@@ -329,11 +339,18 @@ func (e *extractor) addDependencyNode(name, version string, line int) *graph.Nod
 }
 
 func (e *extractor) result() *parser.ParseResult {
+	var sites []parser.CallSite
+	for _, n := range e.nodes {
+		if n.Type == graph.NodeService && n.Properties["ecosystem"] == "python" {
+			sites = append(sites, parser.CallSite{Kind: parser.CatalogBinding, Name: parser.ServiceCatalog, CallerID: n.ID})
+		}
+	}
 	return &parser.ParseResult{
-		Nodes:    e.nodes,
-		Edges:    e.edges,
-		FilePath: e.filePath,
-		Language: parser.LangManifest,
+		CallSites: sites,
+		Nodes:     e.nodes,
+		Edges:     e.edges,
+		FilePath:  e.filePath,
+		Language:  parser.LangManifest,
 	}
 }
 
