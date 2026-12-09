@@ -1,0 +1,1 @@
+{"view":"worktree","generation":3,"pending_embeddings":1,"results":[{"id":"id","name":"Run","qualified_name":"pkg.Run","type":"Function","file_path":"run.go","line":7,"target_id":"tgt","kind":"CALLS","resolved":true,"text":"Run()","lines":[7],"via":"lexical","confidence":"static"}]}

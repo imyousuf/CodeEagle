@@ -64,9 +64,15 @@ This command is typically invoked automatically by the Claude CLI via
 			defer v.Close()
 			symbolStore := symbolReader(cfg)
 			defer symbolStore.Close()
+			var repoPaths []string
+			for _, repo := range cfg.Repositories {
+				if repo.Path != "" {
+					repoPaths = append(repoPaths, repo.Path)
+				}
+			}
 			for _, tool := range mcp.NewSymbolTools(func(ctx context.Context, r search.SymbolRequest) (*search.SymbolResult, error) {
 				return search.Symbols(ctx, symbolStore, r)
-			}) {
+			}, repoPaths...) {
 				registry.Register(tool)
 			}
 			for _, tool := range verbTools(v) {
@@ -75,10 +81,6 @@ This command is typically invoked automatically by the Claude CLI via
 			if cfg.MCP.Tools != "verbs" {
 				store := daemonReadStore(cfg)
 				defer store.Close()
-				var repoPaths []string
-				for _, repo := range cfg.Repositories {
-					repoPaths = append(repoPaths, repo.Path)
-				}
 				ctxBuilder := agents.NewContextBuilder(store, repoPaths...)
 				for _, tool := range agents.NewPlannerTools(ctxBuilder) {
 					registry.Register(tool)

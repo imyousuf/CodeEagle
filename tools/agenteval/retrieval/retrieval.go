@@ -151,7 +151,17 @@ func Command(o Options, args ...string) (string, float64, error) {
 	b, e := cmd.CombinedOutput()
 	return string(b), float64(time.Since(start).Microseconds()) / 1000, e
 }
+
+// Args prepends the shared config flags. Symbol verbs also get --json, because
+// text is their default and prepare plus the callers gate still decode JSON.
+// TextArgs is the same command without --json: the characters an agent sees.
 func (o Options) Args(args ...string) []string {
+	return o.assemble(args, true)
+}
+func (o Options) TextArgs(args ...string) []string {
+	return o.assemble(args, false)
+}
+func (o Options) assemble(args []string, jsonSymbol bool) []string {
 	var a []string
 	if o.Config != "" {
 		a = append(a, "--config", o.Config)
@@ -159,7 +169,31 @@ func (o Options) Args(args ...string) []string {
 	if o.DB != "" {
 		a = append(a, "--db-path", o.DB)
 	}
+	if jsonSymbol {
+		args = jsonSymbolArgs(args)
+	}
 	return append(a, args...)
+}
+func symbolVerb(verb string) bool {
+	switch verb {
+	case "find_symbol", "refs", "callers", "impls":
+		return true
+	default:
+		return false
+	}
+}
+func jsonSymbolArgs(args []string) []string {
+	if len(args) == 0 || !symbolVerb(args[0]) {
+		return args
+	}
+	for _, a := range args[1:] {
+		if a == "--json" {
+			return args
+		}
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, args[0], "--json")
+	return append(out, args[1:]...)
 }
 
 // Paths preserves output order, including JSON string values, and accepts only
@@ -180,8 +214,8 @@ func Paths(output, repo string, tracked []string) []string {
 				}
 				i += start
 				end := i + len(candidate)
-				before := i == 0 || strings.ContainsRune("\"' \t\n", rune(output[i-1]))
-				after := end == len(output) || strings.ContainsRune("\"': \t\n,}", rune(output[end]))
+				before := i == 0 || strings.ContainsRune("\"' \t\n(", rune(output[i-1]))
+				after := end == len(output) || strings.ContainsRune("\"': \t\n,})", rune(output[end]))
 				if before && after {
 					hits = append(hits, hit{f, i})
 					break
@@ -261,7 +295,7 @@ func Run(o Options, qs []schema.Question) ([]Record, error) {
 	var records []Record
 	for _, q := range qs {
 		var allFiles []string
-		var allOutput strings.Builder
+		var allShown strings.Builder
 		var elapsed float64
 		var errs []string
 		for _, p := range Probes(q) {
@@ -270,24 +304,42 @@ func Run(o Options, qs []schema.Question) ([]Record, error) {
 			if !supported[p.Verb] {
 				r.Skipped = true
 			} else {
+				// Symbol verbs run twice: --json (kept in Output for inspection and
+				// for callers that decode it) and the default text, which is what an
+				// agent receives. Recall, ranking and chars are all scored on the
+				// text, so a compact renderer that drops or reorders files shows up
+				// as lost recall rather than passing by construction.
 				s, t, e := Command(o, o.Args(p.Verb, p.Query)...)
-				r.Output = s
-				r.CodeEagle = Score(q, Paths(s, o.Repo, tracked), s)
-				r.CodeEagle.LatencyMS = t
-				if e != nil {
-					r.CodeEagle.Error = e.Error()
-					errs = append(errs, e.Error())
+				shown, shownT, shownE := s, t, e
+				if symbolVerb(p.Verb) {
+					shown, shownT, shownE = Command(o, o.TextArgs(p.Verb, p.Query)...)
 				}
-				allOutput.WriteString(s)
+				r.Output = s
+				r.CodeEagle = Score(q, Paths(shown, o.Repo, tracked), shown)
+				r.CodeEagle.Chars = utf8.RuneCountInString(shown)
+				r.CodeEagle.LatencyMS = shownT
+				var probeErr []string
+				if e != nil {
+					probeErr = append(probeErr, e.Error())
+				}
+				if symbolVerb(p.Verb) && shownE != nil {
+					probeErr = append(probeErr, shownE.Error())
+				}
+				if len(probeErr) > 0 {
+					r.CodeEagle.Error = strings.Join(probeErr, "; ")
+					errs = append(errs, r.CodeEagle.Error)
+				}
+				allShown.WriteString(shown)
 				allFiles = append(allFiles, r.CodeEagle.Files...)
-				elapsed += t
+				elapsed += shownT
 			}
 			if p.Verb != "where" && p.Verb != "pkg" {
 				r.Grep, _ = grep(o, q, []string{p.Query})
 			}
 			records = append(records, r)
 		}
-		ce := Score(q, allFiles, allOutput.String())
+		ce := Score(q, allFiles, allShown.String())
+		ce.Chars = utf8.RuneCountInString(allShown.String())
 		ce.LatencyMS = elapsed
 		ce.Error = strings.Join(errs, "; ")
 		ids := Identifiers(q)

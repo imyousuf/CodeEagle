@@ -1,11 +1,15 @@
 package retrieval
 
 import (
-	"github.com/imyousuf/CodeEagle/tools/agenteval/schema"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/imyousuf/CodeEagle/tools/agenteval/schema"
 )
 
 func TestRunArtifactsAndCoverage(t *testing.T) {
@@ -73,5 +77,122 @@ func TestProbesAndRanking(t *testing.T) {
 	m = Score(q, nil, "FooBar")
 	if m.SymbolRecall != 0 {
 		t.Fatal("symbol substring falsely matched")
+	}
+}
+
+func TestArgsJSONOnlyForSymbolVerbs(t *testing.T) {
+	o := Options{Config: "cfg.yaml", DB: "db"}
+	got := o.Args("find_symbol", "DetectDefaultBranch")
+	want := []string{"--config", "cfg.yaml", "--db-path", "db", "find_symbol", "--json", "DetectDefaultBranch"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Args = %q", got)
+	}
+	plain := o.TextArgs("find_symbol", "DetectDefaultBranch")
+	if slices.Contains(plain, "--json") || !slices.Equal(plain, []string{"--config", "cfg.yaml", "--db-path", "db", "find_symbol", "DetectDefaultBranch"}) {
+		t.Fatalf("TextArgs = %q", plain)
+	}
+	if slices.Contains(o.Args("where", "query text"), "--json") {
+		t.Fatal("where must stay free of --json")
+	}
+	twice := o.Args("callers", "--json", "Target")
+	n := 0
+	for _, a := range twice {
+		if a == "--json" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("--json repeated: %q", twice)
+	}
+}
+
+// Recall, ranking and chars all come from the default text an agent receives;
+// a file only the JSON lists must not count, so a lossy renderer shows as lost recall.
+func TestSymbolProbeScoresTheTextAnAgentReceives(t *testing.T) {
+	const textOut = "callers Target (func a.go:1): 1 sites in 1 files\na.go:10  caller  Target()\n"
+	const jsonOut = `{"results":[{"file_path":"hidden.go","name":"Target","line":9}],"generation":7}`
+	if utf8.RuneCountInString(textOut) == utf8.RuneCountInString(jsonOut) {
+		t.Fatal("fixture text and JSON must differ in length")
+	}
+	q := schema.Question{ID: "q", Category: "callers", Question: "Who calls `Target`?", Gold: schema.Gold{Files: []string{"hidden.go"}, Symbols: []string{"Target"}}}
+	jsonArgs := []string{"--config", "cfg.yaml", "--db-path", "db", "callers", "--json", "Target"}
+	textArgs := []string{"--config", "cfg.yaml", "--db-path", "db", "callers", "Target"}
+	var calls [][]string
+	o := Options{Out: t.TempDir(), Binary: "codeeagle", Config: "cfg.yaml", DB: "db", Execute: func(bin string, args []string) (string, float64, error) {
+		calls = append(calls, slices.Clone(args))
+		if bin == "git" {
+			if args[0] == "ls-files" {
+				return "a.go\nhidden.go\n", 1, nil
+			}
+			return "a.go:1:Target()\n", 1, nil
+		}
+		if len(args) > 0 && args[0] == "--help" {
+			return "  callers <symbol>\n", 1, nil
+		}
+		if slices.Contains(args, "--json") {
+			return jsonOut, 5, nil
+		}
+		return textOut, 2, nil
+	}}
+	rs, e := Run(o, []schema.Question{q})
+	if e != nil {
+		t.Fatal(e)
+	}
+	var jsonN, textN int
+	for _, c := range calls {
+		if slices.Equal(c, jsonArgs) {
+			jsonN++
+		}
+		if slices.Equal(c, textArgs) {
+			textN++
+		}
+	}
+	if jsonN != 1 || textN != 1 {
+		t.Fatalf("symbol calls json=%d text=%d all=%q", jsonN, textN, calls)
+	}
+	var probe, question *Record
+	for i := range rs {
+		if rs[i].Kind == "question" {
+			question = &rs[i]
+		}
+		if rs[i].Probe != nil && rs[i].Probe.Verb == "callers" {
+			probe = &rs[i]
+		}
+	}
+	if probe == nil || question == nil {
+		t.Fatalf("records %+v", rs)
+	}
+	var v struct {
+		Results []struct {
+			File string `json:"file_path"`
+			Line int    `json:"line"`
+		}
+		Generation int `json:"generation"`
+	}
+	if e := json.Unmarshal([]byte(probe.Output), &v); e != nil || len(v.Results) != 1 || v.Results[0].File != "hidden.go" || v.Results[0].Line != 9 || v.Generation != 7 {
+		t.Fatalf("probe output %s: %v", probe.Output, e)
+	}
+	if probe.CodeEagle.Error != "" || probe.CodeEagle.Recall5 != 0 || len(probe.CodeEagle.Files) != 1 || probe.CodeEagle.Files[0] != "a.go" {
+		t.Fatalf("recall must be scored on the text, which omits hidden.go: %+v", probe.CodeEagle)
+	}
+	chars := utf8.RuneCountInString(textOut)
+	if probe.CodeEagle.Chars != chars || question.CodeEagle.Chars != chars {
+		t.Fatalf("chars probe=%d question=%d want %d (json length %d)", probe.CodeEagle.Chars, question.CodeEagle.Chars, chars, utf8.RuneCountInString(jsonOut))
+	}
+	if probe.CodeEagle.LatencyMS != 2 || question.CodeEagle.LatencyMS != 2 {
+		t.Fatalf("latency probe=%v question=%v, want the text call only", probe.CodeEagle.LatencyMS, question.CodeEagle.LatencyMS)
+	}
+	if question.CodeEagle.Recall5 != 0 || question.CodeEagle.SymbolRecall != 1 {
+		t.Fatalf("question %+v", question.CodeEagle)
+	}
+}
+
+// Compact output collapses extra hits into parenthesised lists.
+func TestPathsInsideParentheses(t *testing.T) {
+	out := "tests: 2 sites in 2 files (x_test.go:3 TestA, sub/y_test.go:9 TestB)\n  … +2 in sub (sub/z.go:1 sub/w.go:2)\n"
+	got := Paths(out, "/repo", []string{"x_test.go", "sub/y_test.go", "sub/z.go", "sub/w.go"})
+	want := []string{"x_test.go", "sub/y_test.go", "sub/z.go", "sub/w.go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Paths = %q, want %q", got, want)
 	}
 }

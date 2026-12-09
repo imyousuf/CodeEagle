@@ -1,0 +1,10 @@
+callers DetectDefaultBranch (func internal/gitutil/branch.go:40): 13 sites in 8 files [12 resolved, 1 name-only]
+internal/cli/daemon_owner.go:212  (*owner).open  branch, err := gitutil.DetectDefaultBranch(root)
+internal/indexer/indexer.go:77  Index  idx
+internal/indexer/layers.go:61  build  lay
+internal/indexer/sync.go:88  RunSync  def, err := gitutil.DetectDefaultBranch(repo)
+internal/indexer/sync.go:100  RunSync  second
+internal/indexer/sync.go:110  RunSync  third
+  … +2 in internal/indexer (internal/indexer/sync.go:140 internal/indexer/sync.go:150)
+tests: 4 sites in 3 files (internal/cli/find_symbol_test.go:40 TestSymbol, internal/e2e/views_test.go:88 TestViews, internal/e2e/views_test.go:120 TestViewsAgain, internal/gitutil/branch_test.go:10 TestBranch)  --tests to list
+name-only: internal/x.go:10  f  d.DetectDefaultBranch()

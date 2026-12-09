@@ -1,0 +1,4 @@
+callers A: 1 site in 1 file [1 resolved]
+a.go:1  fa  bodya
+callers B (func b.go:2): 1 site in 1 file [1 resolved]
+b.go:4  fb  bodyb

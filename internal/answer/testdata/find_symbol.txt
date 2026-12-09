@@ -1,0 +1,3 @@
+find_symbol Run: 2 defs in 2 files
+run.go:7  Run  func Run()
+tests: 1 site in 1 file (run_test.go:3 TestRun)  --tests to list
