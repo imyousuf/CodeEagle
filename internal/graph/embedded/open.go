@@ -3,12 +3,29 @@ package embedded
 import (
 	"context"
 	"fmt"
+	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/internal/badgerutil"
 	"os"
 
 	"github.com/imyousuf/CodeEagle/internal/config"
 	"github.com/imyousuf/CodeEagle/internal/gitutil"
 	"github.com/imyousuf/CodeEagle/internal/layers"
 )
+
+// graphWriterOptions bounds bulk-write working memory independently of host
+// RAM. Both direct and daemon writers reach this profile via NewBranchStore.
+// A fixed table size also bounds builders in deeper-level compactions.
+func graphWriterOptions(path string) badger.Options {
+	opts := badgerutil.TunedOptions(path, badgerutil.DBRolePrimary)
+	opts.MemTableSize = 16 << 20
+	opts.NumMemtables = 3
+	opts.NumCompactors = 2
+	opts.BlockCacheSize = min(opts.BlockCacheSize, 64<<20)
+	opts.IndexCacheSize = min(opts.IndexCacheSize, 64<<20)
+	opts.BaseTableSize = 4 << 20
+	opts.TableSizeMultiplier = 1
+	return opts
+}
 
 // Include only a published dirty manifest belonging to this checkout.
 func (s *BranchStore) includeDirtyLayer(paths []string) error {

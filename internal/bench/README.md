@@ -1,5 +1,45 @@
 # Offline indexing benchmarks
 
+Main-publication peak heap has a separate store-level regression benchmark:
+
+```sh
+go test ./internal/graph/embedded -run '^$' -bench BenchmarkPublishMainSynthrepoHeap -benchtime=1x -count=1
+```
+
+It parses a 30,000-file Go/Python/TypeScript synthrepo before timing publication,
+then compares the frozen whole-mutation-plan implementation with bounded
+journaling. A goroutine samples runtime.MemStats.HeapInuse every 5 ms and reports
+`peak-heap-B` and `extra-heap-B` above the post-GC input baseline. Both arms keep
+the input batch resident, so this isolates mutation planning rather than the
+additional savings from streaming preparation. `BenchmarkPublishMainHeap` uses
+a deterministic four-node/three-edge-per-file graph without parsing. These are
+fresh-store publication benchmarks, not incremental-sync RSS measurements.
+Run without other workloads for timing comparisons; confirm production RSS and
+wall time separately on the authorized opal copy. Output is stdout only.
+
+Isolate the writer profile, preparation mode, replay byte bound, soft runtime
+limit, and journal codec with:
+
+```sh
+go test ./internal/graph/embedded -run '^$' -bench 'BenchmarkMain(WriterProfile|Preparation|ReplayBytes|SoftLimit)$' -benchtime=1x -count=1
+go test ./internal/graph/embedded -run '^$' -bench BenchmarkJournalEncoding -benchmem -count=1
+```
+
+Writer and soft-limit pairs use 30,000 synthetic file replacements; preparation
+uses 30,000 cached artifacts and also reports heap retained by the returned
+batch after GC. Replay uses large value-log records to distinguish Badger's
+transaction size estimate from actual retained Go bytes. The soft-limit
+fixture is normally below 4 GiB, so that pair checks overhead, not memory
+pressure at opal scale. These fixtures do not replace the real sync measurement.
+
+Set `CODEEAGLE_TIMINGS=1` for stderr lines reporting main preparation (including
+`streaming=true/false`), journal construction, replay, and cleanup separately.
+Use `CODEEAGLE_TIMINGS_JSON=1` as well for the existing overall sync phase report.
+The CLI summary-capture regression requires streaming preparation on this
+production path. Sync applies a shared 4 GiB Go soft memory limit while active,
+unless `GOMEMLIMIT` is set or the application already has a tighter limit;
+it restores the previous limit when the last overlapping sync ends.
+
 Run `make bench` to write Go's newline-delimited JSON event stream to
 `$BENCH_OUT/baseline.jsonl`. `BENCH_OUT` defaults to
 `bench-out/` in the repository (ignored by git); set it to any writable directory.

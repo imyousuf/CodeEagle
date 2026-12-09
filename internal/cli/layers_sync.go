@@ -46,13 +46,8 @@ func configureLayerSync(ctx context.Context, cfg *config.Config, s *embedded.Bra
 	}
 	c.LayerBranch = selectedLayerBranch(ctx)
 	c.LayerConfigHash = hash
-	c.BeforeMainPublish = func(ctx context.Context, batch embedded.MainBatch) error {
-		for _, file := range batch.Files {
-			if err := capture.ReplaceFile(ctx, file.Path, file.Nodes, file.Edges); err != nil {
-				return err
-			}
-		}
-		return nil
+	c.BeforeMainFile = func(ctx context.Context, file embedded.FileReplacement) error {
+		return capture.ReplaceFile(ctx, file.Path, file.Nodes, file.Edges)
 	}
 	return nil
 }

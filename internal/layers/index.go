@@ -127,8 +127,17 @@ func (i *Index) Sources(id string) []string { return slices.Clone(i.sources[id])
 // FileNodes includes structural contributors whose own FilePath is a
 // directory or empty. They must not disappear when publishing main's files.
 func (i *Index) FileNodes(path string) []*graph.Node {
+	return i.FileNodesMatching(path, nil)
+}
+
+// FileNodesMatching copies only selected IDs. Publication uses this to retain
+// structural contributions without cloning every file-owned property map.
+func (i *Index) FileNodesMatching(path string, include func(string) bool) []*graph.Node {
 	var out []*graph.Node
 	for _, n := range i.fileNodes[path] {
+		if include != nil && !include(n.ID) {
+			continue
+		}
 		copy := *n
 		copy.Properties = maps.Clone(n.Properties)
 		copy.Metrics = maps.Clone(n.Metrics)
@@ -204,8 +213,16 @@ func (i *Index) ReferenceBindings() []parsecache.Binding {
 }
 func (i *Index) Token(token string) []string { return append([]string(nil), i.tokens[token]...) }
 func (i *Index) Edges(path string) []*graph.Edge {
+	return i.EdgesMatching(path, nil)
+}
+
+// EdgesMatching selects by endpoint IDs before copying edge properties.
+func (i *Index) EdgesMatching(path string, include func(string, string) bool) []*graph.Edge {
 	out := make([]*graph.Edge, 0, len(i.edges[path]))
 	for _, e := range i.edges[path] {
+		if include != nil && !include(e.SourceID, e.TargetID) {
+			continue
+		}
 		copy := *e
 		copy.Properties = maps.Clone(e.Properties)
 		out = append(out, &copy)

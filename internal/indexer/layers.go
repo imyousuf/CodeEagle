@@ -228,7 +228,7 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 		}
 		changes.RetryPaths = layerRetries(failed)
 		if len(changes.Files) > 0 || prefixChanged || changes.ConfigHash != mainState.ConfigHash || changes.HeadCommit != mainState.HeadCommit || changes.RetryPaths != mainState.RetryPaths {
-			if err := PublishMainAdvance(ctx, idx.layerStore, changes, idx.beforeMainPublish); err != nil {
+			if err := publishMainAdvance(ctx, idx.layerStore, changes, idx.beforeMainFile, idx.beforeMainPublish); err != nil {
 				return err
 			}
 			idx.recordLayerChanges(changes)

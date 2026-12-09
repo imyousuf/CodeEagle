@@ -10,6 +10,10 @@ import (
 // nodes, links and inventory together. Callers serialize preparation/publication
 // against other code jobs and cache maintenance for this database.
 func PublishMainAdvance(ctx context.Context, graph *embedded.BranchStore, changes layers.Manifest, before ...func(context.Context, embedded.MainBatch) error) error {
+	return publishMainAdvance(ctx, graph, changes, nil, before...)
+}
+
+func publishMainAdvance(ctx context.Context, graph *embedded.BranchStore, changes layers.Manifest, captureFile func(context.Context, embedded.FileReplacement) error, before ...func(context.Context, embedded.MainBatch) error) error {
 	main := graph.PhysicalView(changes.Scope, []string{changes.Scope})
 	if err := main.ResumeMain(ctx); err != nil {
 		return err
@@ -50,10 +54,19 @@ func PublishMainAdvance(ctx context.Context, graph *embedded.BranchStore, change
 			}
 		}
 	}
-	batch, err := main.PrepareMain(ctx, changes)
+	prepare := main.PrepareMainStreaming
+	// Capture hooks retain the historical fully materialized batch contract.
+	for _, capture := range before {
+		if capture != nil {
+			prepare = main.PrepareMain
+			break
+		}
+	}
+	batch, err := prepare(ctx, changes)
 	if err != nil {
 		return err
 	}
+	batch.CaptureFile = captureFile
 	for _, capture := range before {
 		if capture != nil {
 			if err := capture(ctx, batch); err != nil {

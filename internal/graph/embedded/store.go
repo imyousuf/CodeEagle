@@ -82,7 +82,7 @@ func (s *BranchStore) WithReadScopes(extra ...string) *BranchStore {
 // the given write branch and read branches (ordered by priority).
 // The DB is opened in read-write mode with an exclusive lock.
 func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchStore, error) {
-	opts := badgerutil.TunedOptions(dbPath, badgerutil.DBRolePrimary)
+	opts := graphWriterOptions(dbPath)
 	db, err := badger.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("open badger db: %w", err)

@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -73,6 +75,8 @@ func WithProgress() SyncOption {
 // warnFn receives non-fatal warnings (e.g., provider detection failures).
 // logFn receives progress messages.
 func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, verboseMode bool, logFn func(format string, args ...any), warnFn func(format string, args ...any), opts ...SyncOption) (syncErr error) {
+	releaseMemory := acquireSyncMemoryLimit()
+	defer releaseMemory()
 	if mixedLayerRoots(paths) {
 		return syncMixedRoots(cmdCtx, cfg, paths, full, verboseMode, logFn, warnFn, opts...)
 	}
@@ -376,6 +380,37 @@ func RunSync(cmdCtx context.Context, cfg *config.Config, paths []string, full, v
 	timer.Start("")
 
 	return nil
+}
+
+// The runtime limit is process-wide. Share it across overlapping/nested syncs
+// and restore it only when the last sync finishes. Never override GOMEMLIMIT
+// or raise a tighter limit installed by the embedding application.
+var syncMemory struct {
+	sync.Mutex
+	users             int
+	previous, applied int64
+}
+
+func acquireSyncMemoryLimit() func() {
+	syncMemory.Lock()
+	if syncMemory.users == 0 {
+		syncMemory.previous = debug.SetMemoryLimit(-1)
+		syncMemory.applied = syncMemory.previous
+		if os.Getenv("GOMEMLIMIT") == "" && syncMemory.previous > 4<<30 {
+			syncMemory.applied = 4 << 30
+			debug.SetMemoryLimit(syncMemory.applied)
+		}
+	}
+	syncMemory.users++
+	syncMemory.Unlock()
+	return func() {
+		syncMemory.Lock()
+		defer syncMemory.Unlock()
+		syncMemory.users--
+		if syncMemory.users == 0 && debug.SetMemoryLimit(-1) == syncMemory.applied {
+			debug.SetMemoryLimit(syncMemory.previous)
+		}
+	}
 }
 
 func newSyncCmd(extraOptions ...SyncOption) *cobra.Command {

@@ -38,18 +38,21 @@ type IndexerConfig struct {
 	LayerConfigHash   string
 	LayerBranch       string
 	BeforeMainPublish func(context.Context, embedded.MainBatch) error
-	GraphStore        graph.Store
-	ParserRegistry    *parser.Registry
-	WatcherConfig     *watcher.WatcherConfig
-	RepoRoots         []string        // repository root paths for abs→rel path conversion
-	NonGitRoots       map[string]bool // non-git repo roots that need basename prefix in relative paths
-	Verbose           bool
-	Logger            func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
-	LLMClient         llm.Client                       // optional client for explicit RunSummarization calls only
-	AutoSummarize     bool                             // legacy opt-in for explicit RunSummarization; never run by Start
-	PostIndexHook     func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
-	PostChangeHook    func(ctx context.Context) error  // optional model-free hook after a successful watch event
-	ShowProgress      bool                             // show progress bars during sync/index (independent of Verbose)
+	// BeforeMainFile captures one replacement while its journal is prepared.
+	// It must not retain the file or mutate the graph.
+	BeforeMainFile func(context.Context, embedded.FileReplacement) error
+	GraphStore     graph.Store
+	ParserRegistry *parser.Registry
+	WatcherConfig  *watcher.WatcherConfig
+	RepoRoots      []string        // repository root paths for abs→rel path conversion
+	NonGitRoots    map[string]bool // non-git repo roots that need basename prefix in relative paths
+	Verbose        bool
+	Logger         func(format string, args ...any) // optional logger, defaults to fmt.Fprintf(os.Stderr, ...)
+	LLMClient      llm.Client                       // optional client for explicit RunSummarization calls only
+	AutoSummarize  bool                             // legacy opt-in for explicit RunSummarization; never run by Start
+	PostIndexHook  func(ctx context.Context) error  // optional hook called after initial full index (e.g., linker)
+	PostChangeHook func(ctx context.Context) error  // optional model-free hook after a successful watch event
+	ShowProgress   bool                             // show progress bars during sync/index (independent of Verbose)
 	// MarkTranscripts records, on a document that turns out to be a meeting
 	// transcript, that it is one.
 	//
@@ -76,6 +79,7 @@ type Indexer struct {
 	layerConfigHash   string
 	layerBranch       string
 	beforeMainPublish func(context.Context, embedded.MainBatch) error
+	beforeMainFile    func(context.Context, embedded.FileReplacement) error
 	store             graph.Store
 	registry          *parser.Registry
 	wcfg              *watcher.WatcherConfig
@@ -139,6 +143,7 @@ func NewIndexer(cfg IndexerConfig) *Indexer {
 		layerConfigHash:   cfg.LayerConfigHash,
 		layerBranch:       cfg.LayerBranch,
 		beforeMainPublish: cfg.BeforeMainPublish,
+		beforeMainFile:    cfg.BeforeMainFile,
 		store:             cfg.GraphStore,
 		registry:          cfg.ParserRegistry,
 		wcfg:              cfg.WatcherConfig,

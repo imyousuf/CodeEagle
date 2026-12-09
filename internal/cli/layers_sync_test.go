@@ -8,6 +8,7 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/internal/testutil/synthrepo"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +36,35 @@ func TestLayerSyncBuildsMainPackageCards(t *testing.T) {
 	if err := os.WriteFile(readme, []byte("# Package\n\nUNCOMMITTED_README_SENTINEL\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunSync(ctx, cfg, repoPaths(cfg), false, false, quiet, quiet); err != nil {
+	// Exercise the production summary-capture path, not a direct indexer call.
+	// A legacy batch callback silently switched this path back to PrepareMain.
+	t.Setenv("CODEEAGLE_TIMINGS", "1")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStderr := os.Stderr
+	os.Stderr = w
+	defer func() { os.Stderr = oldStderr }()
+	output := make(chan string, 1)
+	go func() { data, _ := io.ReadAll(r); output <- string(data) }()
+	syncErr := RunSync(ctx, cfg, repoPaths(cfg), false, false, quiet, quiet)
+	os.Stderr = oldStderr
+	_ = w.Close()
+	lines := <-output
+	_ = r.Close()
+	if syncErr != nil {
+		t.Fatal(syncErr)
+	}
+	if !strings.Contains(lines, "main prepare streaming=true") || strings.Contains(lines, "streaming=false") {
+		t.Fatalf("CLI sync did not stream preparation: %s", lines)
+	}
+	for _, phase := range []string{"journal", "replay", "cleanup"} {
+		if !strings.Contains(lines, "main "+phase+" ") {
+			t.Fatalf("missing %s timing: %s", phase, lines)
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		t.Fatal(err)
 	}
 	s, err := embedded.NewBranchStore(cfg.Graph.DBPath, "main", []string{"main"})

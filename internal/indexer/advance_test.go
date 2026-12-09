@@ -15,6 +15,62 @@ import (
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
+func TestMainFileCaptureBeforePublication(t *testing.T) {
+	ctx := context.Background()
+	s, err := embedded.NewBranchStore(t.TempDir(), "main", []string{"main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := layers.Manifest{Metadata: layers.Metadata{Scope: "main", RepositoryID: "repo"}, Files: map[string]layers.File{}}
+	for _, path := range []string{"a.go", "b.go", "c.go"} {
+		f := layers.File{Blob: "blob", ParserVersion: "test/v1", ConfigHash: "cfg"}
+		m.Files[path] = f
+		if err := s.LayerStorage().Cache().Put(ctx, layers.CacheKey(m.Metadata, path, f), &parsecache.Entry{
+			FilePath: path, Nodes: []*graph.Node{{ID: path, FilePath: path, Name: path, Type: graph.NodeFunction}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failure := errors.New("capture failed")
+	seen := 0
+	capture := func(ctx context.Context, f embedded.FileReplacement) error {
+		p, err := s.Publishing(ctx)
+		if err != nil || p == nil || !p.Preparing {
+			t.Fatalf("capture outside preparation: %+v %v", p, err)
+		}
+		if len(f.Nodes) != 1 {
+			t.Fatalf("capture lost file data: %+v", f)
+		}
+		for path := range m.Files {
+			if _, err := s.GetNode(ctx, path); err == nil {
+				t.Fatal("graph changed before capture completed")
+			}
+		}
+		seen++
+		if seen == 2 {
+			return failure
+		}
+		return nil
+	}
+	if err := publishMainAdvance(ctx, s, m, capture); !errors.Is(err, failure) {
+		t.Fatalf("capture error: %v", err)
+	}
+	if err := s.ResumeMain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if gen, err := s.Generation(ctx); err != nil || gen != 0 {
+		t.Fatalf("failed capture advanced generation: %d %v", gen, err)
+	}
+	seen = 10
+	if err := publishMainAdvance(ctx, s, m, capture); err != nil {
+		t.Fatal(err)
+	}
+	if seen != 13 {
+		t.Fatalf("captured %d files", seen-10)
+	}
+}
+
 func TestMainAdvancePinsOnlyItsRepository(t *testing.T) {
 	ctx := context.Background()
 	g, err := embedded.NewBranchStore(t.TempDir(), "main", []string{"main"})

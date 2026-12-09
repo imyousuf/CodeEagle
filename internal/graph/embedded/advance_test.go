@@ -14,6 +14,10 @@ func TestMainBatchInterruptedChunksResumeAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	run, cancel := context.WithCancel(ctx)
+	before, err := s.Generation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stop := s.OnCommitted(func(NodeChange) { cancel() })
 	batch := MainBatch{ChunkOperations: 1, Files: []FileReplacement{{Path: "a.go", Nodes: []*graph.Node{{ID: "a", Name: "A", FilePath: "a.go", Type: graph.NodeFunction}}}, {Path: "b.go", Nodes: []*graph.Node{{ID: "b", Name: "B", FilePath: "b.go", Type: graph.NodeFunction}}}}}
 	if err := s.PublishMain(run, batch); err == nil {
@@ -24,6 +28,9 @@ func TestMainBatchInterruptedChunksResumeAfterReopen(t *testing.T) {
 	p, err := s.Publishing(ctx)
 	if err != nil || p == nil || p.Preparing || p.Next != 1 {
 		t.Fatalf("publishing marker %+v %v", p, err)
+	}
+	if gen, err := s.Generation(ctx); err != nil || gen != before {
+		t.Fatalf("partial publication generation = %d, want %d: %v", gen, before, err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -38,6 +45,9 @@ func TestMainBatchInterruptedChunksResumeAfterReopen(t *testing.T) {
 	}
 	if p, err := s.Publishing(ctx); err != nil || p != nil {
 		t.Fatalf("unfinished publication %+v %v", p, err)
+	}
+	if gen, err := s.Generation(ctx); err != nil || gen != before+1 {
+		t.Fatalf("resumed publication generation = %d, want %d: %v", gen, before+1, err)
 	}
 	for _, id := range []string{"a", "b"} {
 		if _, err := s.GetNode(ctx, id); err != nil {

@@ -168,11 +168,33 @@ func (c *Cache) Get(ctx context.Context, k Key) (*Entry, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	data, hit, err := c.read(ctx, key)
-	if err != nil || !hit {
+	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	entry, err := decode(data)
+	if c.db == nil {
+		return nil, false, errors.New("parse cache requires a database")
+	}
+	// Decode within the value callback: gob owns its decoded strings/maps,
+	// so keeping a second copy of the encoded artifact is unnecessary.
+	var entry *Entry
+	read := func(txn *badger.Txn) error {
+		item, err := txn.Get(key)
+		if err != nil {
+			return err
+		}
+		return item.Value(func(data []byte) error {
+			entry, err = decode(data)
+			return err
+		})
+	}
+	if held, ok := ctx.Value(readTransactionKey{}).(readTransaction); ok && held.db == c.db && held.txn != nil {
+		err = read(held.txn)
+	} else {
+		err = c.db.View(read)
+	}
+	if errors.Is(err, badger.ErrKeyNotFound) {
+		return nil, false, nil
+	}
 	return entry, err == nil, err
 }
 func (c *Cache) Put(ctx context.Context, k Key, entry *Entry) error {
