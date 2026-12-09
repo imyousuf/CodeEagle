@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/dgraph-io/badger/v4"
+	"sort"
 	"strings"
+
+	"github.com/dgraph-io/badger/v4"
 )
 
 // PinRepository preserves a live repository layer's inherited file versions
@@ -48,80 +50,86 @@ func (s *Store) PinRepository(ctx context.Context, scope, repo string, old map[s
 		}
 		values[path] = data
 	}
-	return s.backend.Update(ctx, scope, func(txn *badger.Txn) error {
+	if _, _, err := s.settle(ctx, scope); err != nil {
+		return err
+	}
+	state, err := s.RepositoryState(ctx, scope, repo)
+	if err != nil {
+		return err
+	}
+	return s.publish(ctx, scope, true, repo, state.Generation, publishOpts{}, func(txn *badger.Txn) ([]layerOp, []layerKV, error) {
 		state, err := repositoryState(txn, scope, repo)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if state.Generation == 0 {
-			return errors.New("cannot pin unpublished repository layer")
+			return nil, nil, errors.New("cannot pin unpublished repository layer")
 		}
 		combined, err := metadata(txn, scope)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
+		var ops []layerOp
 		for path, data := range values {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, nil, err
 			}
 			key := append(prefix(scope), []byte(path)...)
 			item, err := txn.Get(key)
 			if err == nil {
 				var existing File
 				if err := item.Value(func(b []byte) error { return decode(b, &existing) }); err != nil {
-					return err
+					return nil, nil, err
 				}
 				if FileRepository(combined, existing) != repo {
-					return fmt.Errorf("pin path %q belongs to another repository", path)
+					return nil, nil, fmt.Errorf("pin path %q belongs to another repository", path)
 				}
 				continue
 			}
 			if !errors.Is(err, badger.ErrKeyNotFound) {
-				return err
+				return nil, nil, err
 			}
-			if err := txn.Set(key, data); err != nil {
-				return err
-			}
+			ops = append(ops, layerOp{Path: path, Val: data})
 		}
-		return bumpRepository(txn, combined, state)
+		sort.Slice(ops, func(i, j int) bool { return ops[i].Path < ops[j].Path })
+		_, sets, err := planRepositoryBump(txn, combined, state)
+		return ops, sets, err
 	})
 }
 
-func bumpRepository(txn *badger.Txn, combined Metadata, state RepositoryState) error {
+func planRepositoryBump(txn *badger.Txn, combined Metadata, state RepositoryState) (RepositoryState, []layerKV, error) {
 	if combined.Generation == ^uint64(0) || state.Generation == ^uint64(0) {
-		return errors.New("layer generation overflow")
+		return state, nil, errors.New("layer generation overflow")
 	}
+	var sets []layerKV
 	// Migrate the first repository's revision before bumping shared metadata.
 	if _, err := txn.Get(repositoryKey(combined.Scope, combined.RepositoryID)); errors.Is(err, badger.ErrKeyNotFound) && !combined.Partitioned {
 		data, err := encode(RepositoryState{Metadata: combined})
 		if err != nil {
-			return err
+			return state, nil, err
 		}
-		if err := txn.Set(repositoryKey(combined.Scope, combined.RepositoryID), data); err != nil {
-			return err
-		}
+		sets = append(sets, layerKV{Key: repositoryKey(combined.Scope, combined.RepositoryID), Val: data})
 	} else if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
-		return err
+		return state, nil, err
 	}
 	state.Generation = combined.Generation + 1
 	combined.Generation++
 	combined.Partitioned = true
 	data, err := encode(state)
 	if err != nil {
-		return err
+		return state, nil, err
 	}
-	if err := txn.Set(repositoryKey(state.Scope, state.RepositoryID), data); err != nil {
-		return err
-	}
+	sets = append(sets, layerKV{Key: repositoryKey(state.Scope, state.RepositoryID), Val: data})
 	if combined.RepositoryID == state.RepositoryID {
 		combined.BaseCommit = state.BaseCommit
 		combined.HeadCommit = state.HeadCommit
 	}
 	data, err = encode(combined)
 	if err != nil {
-		return err
+		return state, nil, err
 	}
-	return txn.Set(metaKey(combined.Scope), data)
+	sets = append(sets, layerKV{Key: metaKey(combined.Scope), Val: data})
+	return state, sets, nil
 }
 
 // FinishAdvance runs after main publication. Matching pins can now fall through
@@ -133,35 +141,43 @@ func (s *Store) FinishAdvance(ctx context.Context, scope, repo, base string, cur
 	if err := validRepository(repo); err != nil {
 		return err
 	}
-	return s.backend.Update(ctx, scope, func(txn *badger.Txn) error {
+	if _, _, err := s.settle(ctx, scope); err != nil {
+		return err
+	}
+	state, err := s.RepositoryState(ctx, scope, repo)
+	if err != nil {
+		return err
+	}
+	return s.publish(ctx, scope, true, repo, state.Generation, publishOpts{}, func(txn *badger.Txn) ([]layerOp, []layerKV, error) {
 		combined, err := metadata(txn, scope)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		state, err := repositoryState(txn, scope, repo)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if state.Generation == 0 {
-			return errors.New("cannot advance unpublished repository layer")
+			return nil, nil, errors.New("cannot advance unpublished repository layer")
 		}
+		var ops []layerOp
 		for path, f := range current {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, nil, err
 			}
 			if path == "" || strings.ContainsRune(path, 0) {
-				return errors.New("invalid pin path")
+				return nil, nil, errors.New("invalid pin path")
 			}
 			item, err := txn.Get(append(prefix(scope), []byte(path)...))
 			if errors.Is(err, badger.ErrKeyNotFound) {
 				continue
 			}
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			var pin File
 			if err := item.Value(func(b []byte) error { return decode(b, &pin) }); err != nil {
-				return err
+				return nil, nil, err
 			}
 			if FileRepository(combined, pin) != repo {
 				continue
@@ -169,12 +185,12 @@ func (s *Store) FinishAdvance(ctx context.Context, scope, repo, base string, cur
 			pin.RepositoryID = repo
 			f.RepositoryID = repo
 			if pin == f {
-				if err := txn.Delete(append(prefix(scope), []byte(path)...)); err != nil {
-					return err
-				}
+				ops = append(ops, layerOp{Path: path, Del: true})
 			}
 		}
+		sort.Slice(ops, func(i, j int) bool { return ops[i].Path < ops[j].Path })
 		state.BaseCommit = base
-		return bumpRepository(txn, combined, state)
+		_, sets, err := planRepositoryBump(txn, combined, state)
+		return ops, sets, err
 	})
 }

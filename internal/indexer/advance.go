@@ -15,6 +15,9 @@ func PublishMainAdvance(ctx context.Context, graph *embedded.BranchStore, change
 		return err
 	}
 	manifests := layers.NewStore(main.LayerStorage())
+	if err := manifests.Resume(ctx); err != nil {
+		return err
+	}
 	paths := make([]string, 0, len(changes.Files))
 	for p := range changes.Files {
 		paths = append(paths, p)
@@ -27,15 +30,24 @@ func PublishMainAdvance(ctx context.Context, graph *embedded.BranchStore, change
 	if err != nil {
 		return err
 	}
-	for _, state := range states {
-		if state.RepositoryID != changes.RepositoryID || state.Scope == changes.Scope {
-			continue
-		}
-		if state.ParentScope != "" && state.ParentScope != changes.Scope {
-			continue
-		}
-		if err := manifests.PinRepository(ctx, state.Scope, state.RepositoryID, old); err != nil {
-			return err
+	// A layer that did not exist before main's first publication, or whose
+	// base is that empty inventory, has nothing to preserve. Pinning a deleted
+	// sentinel for every new path would hide main and overflow one transaction.
+	mainState, err := manifests.MainState(ctx, changes.RepositoryID)
+	if err != nil {
+		return err
+	}
+	if mainState.HeadCommit != "" {
+		for _, state := range states {
+			if state.RepositoryID != changes.RepositoryID || state.Scope == changes.Scope {
+				continue
+			}
+			if state.ParentScope != "" && state.ParentScope != changes.Scope {
+				continue
+			}
+			if err := manifests.PinRepository(ctx, state.Scope, state.RepositoryID, old); err != nil {
+				return err
+			}
 		}
 	}
 	batch, err := main.PrepareMain(ctx, changes)

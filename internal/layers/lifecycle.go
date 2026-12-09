@@ -101,10 +101,34 @@ func (s *Store) Touch(ctx context.Context, scope, repo string, checkedOut bool, 
 	})
 }
 
+// childBlocks reports ErrGeneration when a repository still parents another
+// layer. Retain parents even if the child's own expiry will happen later in
+// this sweep. A following sweep can remove the now-unused parent.
+func childBlocks(ctx context.Context, txn *badger.Txn, repo, scope string) error {
+	children := txn.NewIterator(badger.DefaultIteratorOptions)
+	defer children.Close()
+	p := []byte("lr\x00")
+	for children.Seek(p); children.ValidForPrefix(p); children.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var child RepositoryState
+		if err := children.Item().Value(func(b []byte) error { return decode(b, &child) }); err != nil {
+			return err
+		}
+		if child.RepositoryID == repo && child.ParentScope == scope {
+			return ErrGeneration
+		}
+	}
+	return nil
+}
+
 // Expire deletes whole repository partitions that have not been checked out or
 // queried for 14 days. live is a freshly probed scope/repository set; persisted
 // CheckedOut alone cannot protect a worktree that was removed while offline.
-// The revision and timestamp are rechecked inside every deletion transaction.
+// The revision and timestamp are rechecked inside the deletion. A manifest that
+// does not fit in one transaction is journaled; readers keep the previous
+// files until the metadata flip, and a conflicting use restores them.
 func (s *Store) Expire(ctx context.Context, now time.Time, live map[string]bool, limit int) (int, error) {
 	states, err := s.Repositories(ctx)
 	if err != nil {
@@ -118,64 +142,57 @@ func (s *Store) Expire(ctx context.Context, now time.Time, live map[string]bool,
 		if live[state.Scope+"\x00"+state.RepositoryID] || state.LastUsed.IsZero() || now.Sub(state.LastUsed) < IdleLifetime {
 			continue
 		}
-		err := s.backend.Update(ctx, state.Scope, func(txn *badger.Txn) error {
-			// Retain parents even if the child's own expiry will happen later
-			// in this sweep. A following sweep can remove the now-unused parent.
-			children := txn.NewIterator(badger.DefaultIteratorOptions)
-			p := []byte("lr\x00")
-			for children.Seek(p); children.ValidForPrefix(p); children.Next() {
-				if err := ctx.Err(); err != nil {
-					children.Close()
-					return err
-				}
-				var child RepositoryState
-				if err := children.Item().Value(func(b []byte) error { return decode(b, &child) }); err != nil {
-					children.Close()
-					return err
-				}
-				if child.RepositoryID == state.RepositoryID && child.ParentScope == state.Scope {
-					children.Close()
-					return ErrGeneration
-				}
+		if _, _, err := s.settle(ctx, state.Scope); err != nil {
+			return removed, err
+		}
+		current, err := s.RepositoryState(ctx, state.Scope, state.RepositoryID)
+		if err != nil {
+			return removed, err
+		}
+		if current.Generation != state.Generation || !current.LastUsed.Equal(state.LastUsed) {
+			continue
+		}
+		err = s.publish(ctx, state.Scope, true, state.RepositoryID, current.Generation, publishOpts{VerifyUse: true, VerifyChildren: true, ExpectUsed: current.LastUsed}, func(txn *badger.Txn) ([]layerOp, []layerKV, error) {
+			if err := childBlocks(ctx, txn, state.RepositoryID, state.Scope); err != nil {
+				return nil, nil, err
 			}
-			children.Close()
-			current, err := repositoryState(txn, state.Scope, state.RepositoryID)
+			fresh, err := repositoryState(txn, state.Scope, state.RepositoryID)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
-			if current.Generation != state.Generation || !current.LastUsed.Equal(state.LastUsed) {
-				return ErrGeneration
+			if fresh.Generation != state.Generation || !fresh.LastUsed.Equal(state.LastUsed) {
+				return nil, nil, ErrGeneration
 			}
 			combined, err := metadata(txn, state.Scope)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
-			var keys [][]byte
+			if combined.Generation == ^uint64(0) {
+				return nil, nil, errors.New("layer generation overflow")
+			}
+			var ops []layerOp
 			if err := scanFiles(ctx, txn, state.Scope, func(p string, f File) error {
 				if FileRepository(combined, f) == state.RepositoryID {
-					keys = append(keys, append(prefix(state.Scope), []byte(p)...))
+					ops = append(ops, layerOp{Path: p, Del: true})
 				}
 				return nil
 			}); err != nil {
-				return err
+				return nil, nil, err
 			}
-			for _, k := range keys {
-				if err := txn.Delete(k); err != nil {
-					return err
-				}
-			}
-			if err := txn.Delete(repositoryKey(state.Scope, state.RepositoryID)); err != nil {
-				return err
-			}
+			sort.Slice(ops, func(i, j int) bool { return ops[i].Path < ops[j].Path })
 			combined.Partitioned = true
 			combined.Generation++
-			// Keep the empty scope metadata generation as a deletion revision. This
+			// Keep the scope metadata generation as a deletion revision. This
 			// prevents an old cache entry from matching a newly recreated scope.
 			data, err := encode(combined)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
-			return txn.Set(metaKey(state.Scope), data)
+			sets := []layerKV{
+				{Key: repositoryKey(state.Scope, state.RepositoryID), Del: true},
+				{Key: metaKey(state.Scope), Val: data},
+			}
+			return ops, sets, nil
 		})
 		if errors.Is(err, ErrGeneration) {
 			continue

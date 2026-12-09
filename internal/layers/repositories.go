@@ -57,7 +57,10 @@ func (s *Store) RepositoryState(ctx context.Context, scope, repo string) (Reposi
 	return state, err
 }
 func scanFiles(ctx context.Context, txn *badger.Txn, scope string, visit func(string, File) error) error {
-	p := prefix(scope)
+	p, err := visiblePrefix(txn, scope)
+	if err != nil {
+		return err
+	}
 	opts := badger.DefaultIteratorOptions
 	opts.Prefix = p
 	it := txn.NewIterator(opts)
@@ -153,53 +156,66 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 		values[p] = data
 		files[p] = f
 	}
+	prior, resumed, err := s.settle(ctx, m.Scope)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if resumed && prior.CheckRepo && prior.RepoID == m.RepositoryID && prior.Expected == expected {
+		current, err := s.LoadRepository(ctx, m.Scope, m.RepositoryID)
+		if err != nil {
+			return Manifest{}, err
+		}
+		if repositoryManifestSame(current, Manifest{Metadata: m.Metadata, Files: files}) {
+			return current, nil
+		}
+		expected = current.Generation
+	}
 	var published Metadata
-	err := s.backend.Update(ctx, m.Scope, func(txn *badger.Txn) error {
+	err = s.publish(ctx, m.Scope, true, m.RepositoryID, expected, publishOpts{}, func(txn *badger.Txn) ([]layerOp, []layerKV, error) {
+		var sets []layerKV
 		if m.ParentScope != "" {
 			parent, err := repositoryState(txn, m.ParentScope, m.RepositoryID)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			if parent.Generation > 0 {
 				if parent.ParentScope != "" {
-					return errors.New("dirty layers require a committed parent")
+					return nil, nil, errors.New("dirty layers require a committed parent")
 				}
 				// Touch the parent's record without changing its contents. This
 				// conflicts with concurrent expiry, preventing orphan children.
 				data, err := encode(parent)
 				if err != nil {
-					return err
+					return nil, nil, err
 				}
-				if err := txn.Set(repositoryKey(parent.Scope, parent.RepositoryID), data); err != nil {
-					return err
-				}
+				sets = append(sets, layerKV{Key: repositoryKey(parent.Scope, parent.RepositoryID), Val: data})
 			} else {
 				item, err := txn.Get(mainKey(m.RepositoryID))
 				if err != nil {
-					return fmt.Errorf("missing layer parent: %w", err)
+					return nil, nil, fmt.Errorf("missing layer parent: %w", err)
 				}
 				var main MainState
 				if err := item.Value(func(b []byte) error { return decode(b, &main) }); err != nil {
-					return err
+					return nil, nil, err
 				}
 				if main.Scope != m.ParentScope {
-					return errors.New("missing committed parent")
+					return nil, nil, errors.New("missing committed parent")
 				}
 			}
 		}
 		combined, err := metadata(txn, m.Scope)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		old, err := repositoryState(txn, m.Scope, m.RepositoryID)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if old.Generation != expected {
-			return ErrGeneration
+			return nil, nil, ErrGeneration
 		}
 		if combined.Generation == ^uint64(0) || old.Generation == ^uint64(0) {
-			return errors.New("layer generation overflow")
+			return nil, nil, errors.New("layer generation overflow")
 		}
 		// Preserve a legacy repository's revision before the combined generation
 		// changes; existing files can keep their legacy identity fallback.
@@ -208,35 +224,40 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 			if _, err := txn.Get(key); errors.Is(err, badger.ErrKeyNotFound) {
 				data, err := encode(RepositoryState{Metadata: combined})
 				if err != nil {
-					return err
+					return nil, nil, err
 				}
-				if err := txn.Set(key, data); err != nil {
-					return err
-				}
+				sets = append(sets, layerKV{Key: key, Val: data})
 			} else if err != nil {
-				return err
+				return nil, nil, err
 			}
 		}
-		var remove []string
+		live, err := readLiveFiles(ctx, txn, m.Scope)
+		if err != nil {
+			return nil, nil, err
+		}
 		if err := scanFiles(ctx, txn, m.Scope, func(p string, f File) error {
-			if FileRepository(combined, f) == m.RepositoryID {
-				remove = append(remove, p)
-			} else if _, ok := values[p]; ok {
-				return fmt.Errorf("manifest path %q belongs to another repository", p)
+			if FileRepository(combined, f) != m.RepositoryID {
+				if _, ok := values[p]; ok {
+					return fmt.Errorf("manifest path %q belongs to another repository", p)
+				}
 			}
 			return nil
 		}); err != nil {
-			return err
+			return nil, nil, err
 		}
-		for _, p := range remove {
-			if err := txn.Delete(append(prefix(m.Scope), []byte(p)...)); err != nil {
-				return err
+		// Keep other repositories' entries. Replace only this repository's paths.
+		next := map[string][]byte{}
+		for p, data := range live {
+			var f File
+			if err := decode(data, &f); err != nil {
+				return nil, nil, err
+			}
+			if FileRepository(combined, f) != m.RepositoryID {
+				next[p] = data
 			}
 		}
 		for p, data := range values {
-			if err := txn.Set(append(prefix(m.Scope), []byte(p)...), data); err != nil {
-				return err
-			}
+			next[p] = data
 		}
 		published = m.Metadata
 		published.Generation = combined.Generation + 1
@@ -244,11 +265,9 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 		old.LastUsed = time.Now().UTC()
 		data, err := encode(old)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		if err := txn.Set(repositoryKey(m.Scope, m.RepositoryID), data); err != nil {
-			return err
-		}
+		sets = append(sets, layerKV{Key: repositoryKey(m.Scope, m.RepositoryID), Val: data})
 		if combined.Generation == 0 {
 			combined = m.Metadata
 		}
@@ -261,12 +280,30 @@ func (s *Store) ReplaceRepository(ctx context.Context, m Manifest, expected uint
 		}
 		data, err = encode(combined)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		return txn.Set(metaKey(m.Scope), data)
+		sets = append(sets, layerKV{Key: metaKey(m.Scope), Val: data})
+		return fileOps(live, next), sets, nil
 	})
 	if err != nil {
 		return Manifest{}, err
 	}
 	return Manifest{Metadata: published, Files: files}, nil
+}
+
+func repositoryManifestSame(got, want Manifest) bool {
+	a, b := got.Metadata, want.Metadata
+	a.Generation, b.Generation = 0, 0
+	a.Partitioned, b.Partitioned = false, false
+	if a != b || len(got.Files) != len(want.Files) {
+		return false
+	}
+	for p, f := range want.Files {
+		gf := got.Files[p]
+		gf.RepositoryID, f.RepositoryID = "", ""
+		if gf != f {
+			return false
+		}
+	}
+	return true
 }
