@@ -10,7 +10,7 @@ require (
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/google/uuid v1.6.0
 	github.com/imyousuf/CodeEagle/pkg/jev v0.1.0
-	github.com/imyousuf/CodeEagle/pkg/kit v0.0.0-20261209003402-36335cc90914
+	github.com/imyousuf/CodeEagle/pkg/kit v0.0.0-20261209040043-502545f85ef8
 	github.com/imyousuf/CodeEagle/pkg/llm v0.0.0-20261111224124-7e58ed03d72d
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/shirou/gopsutil/v4 v4.26.2

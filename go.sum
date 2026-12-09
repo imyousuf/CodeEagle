@@ -127,8 +127,8 @@ github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/ad
 github.com/hybridgroup/mjpeg v0.0.0-20140228234708-4680f319790e/go.mod h1:eagM805MRKrioHYuU7iKLUyFPVKqVV6um5DAvCkUtXs=
 github.com/imyousuf/CodeEagle/pkg/jev v0.1.0 h1:o4A8KgDeWtGRRDQ8BYwNWN2DIpml1HwpYCTJjoyy+l8=
 github.com/imyousuf/CodeEagle/pkg/jev v0.1.0/go.mod h1:FQ9IsZFBAubHWw/ndXMTCDAICQVc4ON1lobXKQosXsM=
-github.com/imyousuf/CodeEagle/pkg/kit v0.0.0-20261209003402-36335cc90914 h1:ZROiuUBEwzbo59AnJmoCyxvV6NZS5cOqLQxbN6FsBHA=
-github.com/imyousuf/CodeEagle/pkg/kit v0.0.0-20261209003402-36335cc90914/go.mod h1:5ouiawWT1IKokbSzL4xE5KTQw8wcnPW3kKMbVsBxx9g=
+github.com/imyousuf/CodeEagle/pkg/kit v0.0.0-20261209040043-502545f85ef8 h1:h72lMWTYXDu0T8NYAa0gDN941SLYP0A/PWqUIvMIg7o=
+github.com/imyousuf/CodeEagle/pkg/kit v0.0.0-20261209040043-502545f85ef8/go.mod h1:5ouiawWT1IKokbSzL4xE5KTQw8wcnPW3kKMbVsBxx9g=
 github.com/imyousuf/CodeEagle/pkg/llm v0.0.0-20261111224124-7e58ed03d72d h1:YPdMzImu45barSV6583RLk922qE4FGfQqlzPmoFPvxk=
 github.com/imyousuf/CodeEagle/pkg/llm v0.0.0-20261111224124-7e58ed03d72d/go.mod h1:KC2Fh1NulWeF5yFiKO5cr6CJE8gpldNhplPi1VFn4sA=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
