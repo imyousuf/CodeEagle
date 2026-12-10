@@ -1,6 +1,7 @@
 package retrieval
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -147,9 +148,18 @@ func Command(o Options, args ...string) (string, float64, error) {
 	if o.Home != "" {
 		cmd.Env = append(cmd.Env, "HOME="+o.Home)
 	}
+	// Answers are read from stdout alone. A library linked into the binary may
+	// warn on stderr (poppler builds do on some CPUs), which would otherwise
+	// corrupt the JSON the harness decodes; stderr is kept for failures.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	start := time.Now()
-	b, e := cmd.CombinedOutput()
-	return string(b), float64(time.Since(start).Microseconds()) / 1000, e
+	e := cmd.Run()
+	ms := float64(time.Since(start).Microseconds()) / 1000
+	if e != nil {
+		return stdout.String() + stderr.String(), ms, e
+	}
+	return stdout.String(), ms, nil
 }
 
 // Args prepends the shared config flags. Symbol verbs also get --json, because
