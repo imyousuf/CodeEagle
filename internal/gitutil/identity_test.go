@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/imyousuf/CodeEagle/internal/testutil/synthrepo"
 )
@@ -195,5 +196,62 @@ func TestOriginNormalization(t *testing.T) {
 		if got := normalizedOrigin(remote, "/unused"); got != want {
 			t.Fatalf("%s normalized=%s want=%s", remote, got, want)
 		}
+	}
+}
+
+// Root commits are listed once per HEAD commit: later resolutions, in this
+// process or another, read them from the cache instead of walking history.
+func TestRootCommitsAreCachedPerHead(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("HOME", cache)
+	defer func(d time.Duration) { persistRootsAfter = d }(persistRootsAfter)
+	persistRootsAfter = 0
+	repo := portableRepo(t, "cached identity")
+	first, err := ResolveIdentity(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, _ := filepath.Glob(filepath.Join(cache, "codeeagle", "identity", "*"))
+	if len(files) != 1 {
+		t.Fatalf("cache files = %v, want one", files)
+	}
+	// A cached answer is used as is: prove it by planting a different root
+	// list and dropping the in-memory copy.
+	planted := strings.Repeat("a", 40)
+	if err := os.WriteFile(files[0], []byte(planted+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootCache.Clear()
+	again, err := ResolveIdentity(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.RepositoryID != identityDigest("git-roots-v1\x00"+planted) {
+		t.Fatalf("cache not used: %s vs first %s", again.RepositoryID, first.RepositoryID)
+	}
+	// A new HEAD is a new key; its roots are listed again and are the real ones.
+	write(t, repo, "next.txt", "next\n")
+	commit(t, repo, "next")
+	rootCache.Clear()
+	moved, err := ResolveIdentity(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved.RepositoryID != first.RepositoryID {
+		t.Fatalf("after a new commit id=%s, want %s", moved.RepositoryID, first.RepositoryID)
+	}
+	// A corrupt cache entry is ignored.
+	files, _ = filepath.Glob(filepath.Join(cache, "codeeagle", "identity", "*"))
+	for _, f := range files {
+		os.WriteFile(f, []byte("not-an-oid\n"), 0o644)
+	}
+	rootCache.Clear()
+	fixed, err := ResolveIdentity(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fixed.RepositoryID != first.RepositoryID {
+		t.Fatalf("corrupt cache was trusted: %s", fixed.RepositoryID)
 	}
 }

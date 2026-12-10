@@ -3,6 +3,7 @@ package gitutil
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Identity separates the checkout to read from the repository it belongs to.
@@ -87,12 +90,10 @@ func portableRepositoryID(ctx context.Context, root, common string) (string, str
 	for _, oid := range strings.Fields(string(shallow)) {
 		boundaries[oid] = true
 	}
-	out, err := identityGit(ctx, root, "--no-replace-objects", "rev-list", "--max-parents=0", "HEAD")
+	roots, err := rootCommits(ctx, root, common, shallow)
 	if err != nil {
 		return "", "", err
 	}
-	roots := strings.Fields(out)
-	sort.Strings(roots)
 	complete := len(roots) > 0
 	for _, oid := range roots {
 		if boundaries[oid] {
@@ -112,6 +113,88 @@ func portableRepositoryID(ctx context.Context, root, common string) (string, str
 		}
 	}
 	return identityDigest(common), "git-common-dir", nil
+}
+
+// The root commits reachable from a commit never change, but listing them
+// walks the whole history: 0.3 s on a 40k-commit repository, paid by every
+// query. They are therefore cached per (common dir, HEAD commit, shallow
+// boundary), in memory and in the user cache directory.
+var rootCache sync.Map // key -> []string
+
+// persistRootsAfter keeps small repositories (and every test's throwaway
+// repository) out of the user cache directory: their walk is already cheap.
+var persistRootsAfter = 50 * time.Millisecond
+
+func rootCommits(ctx context.Context, root, common string, shallow []byte) ([]string, error) {
+	head, err := identityGit(ctx, root, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil {
+		return listRootCommits(ctx, root)
+	}
+	key := identityDigest("roots-v1\x00" + common + "\x00" + strings.TrimSpace(head) + "\x00" + string(shallow))
+	if v, ok := rootCache.Load(key); ok {
+		return v.([]string), nil
+	}
+	file := ""
+	if dir, err := os.UserCacheDir(); err == nil {
+		file = filepath.Join(dir, "codeeagle", "identity", key)
+		if b, err := os.ReadFile(file); err == nil {
+			if roots := strings.Fields(string(b)); len(roots) > 0 && validOIDs(roots) {
+				rootCache.Store(key, roots)
+				return roots, nil
+			}
+		}
+	}
+	start := time.Now()
+	roots, err := listRootCommits(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	rootCache.Store(key, roots)
+	if file != "" && len(roots) > 0 && time.Since(start) >= persistRootsAfter {
+		_ = writeFileAtomic(file, []byte(strings.Join(roots, "\n")+"\n"))
+	}
+	return roots, nil
+}
+
+func listRootCommits(ctx context.Context, root string) ([]string, error) {
+	out, err := identityGit(ctx, root, "--no-replace-objects", "rev-list", "--max-parents=0", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	roots := strings.Fields(out)
+	sort.Strings(roots)
+	return roots, nil
+}
+
+func validOIDs(oids []string) bool {
+	for _, oid := range oids {
+		if len(oid) != 40 && len(oid) != 64 {
+			return false
+		}
+		for _, c := range oid {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".roots-*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func canonical(path string) (string, error) {
