@@ -75,30 +75,73 @@ func lightStem(w string) string {
 		}
 	case strings.HasSuffix(w, "ied") && len(w)-3 >= 3:
 		return strings.TrimSuffix(w, "ied") + "y"
+	case strings.HasSuffix(w, "ies") && len(w)-3 >= 3:
+		return strings.TrimSuffix(w, "ies") + "y"
 	case strings.HasSuffix(w, "ed") && len(w) >= 6 && w[len(w)-3] == 'e':
-		// "changed" → "change"
 		return w[:len(w)-1]
 	case strings.HasSuffix(w, "ed") && len(w)-2 >= 4:
-		return strings.TrimSuffix(w, "ed")
+		stem := strings.TrimSuffix(w, "ed")
+		if len(stem) >= 5 && stem[len(stem)-1] == stem[len(stem)-2] {
+			stem = stem[:len(stem)-1]
+		}
+		return stem
+	case strings.HasSuffix(w, "es") && len(w)-2 >= 4:
+		stem := strings.TrimSuffix(w, "es")
+		if strings.HasSuffix(stem, "ch") || strings.HasSuffix(stem, "sh") ||
+			strings.HasSuffix(stem, "ss") || strings.HasSuffix(stem, "x") ||
+			strings.HasSuffix(stem, "z") {
+			return stem
+		}
+		return strings.TrimSuffix(w, "s")
 	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && len(w)-1 >= 4:
 		return strings.TrimSuffix(w, "s")
 	}
 	return w
 }
 
+func canonStemSynonym(stem string) string {
+	if c := canonSynonym(stem); c != "" {
+		return c
+	}
+	if len(stem) >= 4 {
+		if c := canonSynonym(stem + "e"); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
 func tokensMatch(term, token string) bool {
-	if term == token || lightStem(term) == lightStem(token) {
+	if term == token {
+		return true
+	}
+	st, sk := lightStem(term), lightStem(token)
+	if st == sk {
+		return true
+	}
+	// Silent-e normalization: "changing"->"chang" matches "change"->"change",
+	// "handling"->"handl" matches "handle"->"handle", "ignoring"->"ignor" matches "ignore".
+	if len(st) >= 4 && len(sk) >= 4 && (st+"e" == sk || sk+"e" == st) {
 		return true
 	}
 	ct, ck := canonSynonym(term), canonSynonym(token)
-	return ct != "" && ct == ck
+	if ct != "" && ct == ck {
+		return true
+	}
+	cs1, cs2 := canonStemSynonym(st), canonStemSynonym(sk)
+	return cs1 != "" && cs1 == cs2
 }
 
 func countMatches(tokens []string, term string) float64 {
 	n := 0.0
+	st := lightStem(term)
 	for _, tok := range tokens {
 		if tokensMatch(term, tok) {
-			n++
+			n += 1.0
+		} else if len(st) >= 5 && strings.HasPrefix(tok, st) {
+			n += PrefixCredit
+		} else if len(tok) >= 5 && strings.HasPrefix(st, tok) {
+			n += PrefixCredit * 0.8
 		}
 	}
 	return n
@@ -142,8 +185,10 @@ func extraTerms(query string) []string {
 	return out
 }
 
-// identifiers are CamelCase, snake_case, dotted, or backticked tokens.
-// A single capitalised word is ordinary prose and is not one.
+// identifiers are CamelCase, snake_case, or dotted tokens (backticked or plain).
+// Single lowercase or capitalised words (e.g. `sync`, `worker`, `Format`) are
+// left to BM25 so CLI subcommands and common method names do not pin unrelated
+// helpers or test fixtures.
 func identifiers(query string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -197,6 +242,9 @@ func identifiers(query string) []string {
 }
 
 func identifierShaped(s string) bool {
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
 	// "cache.md" is a file name. "search.Hybrid" is a dotted symbol.
 	if i := strings.LastIndex(s, "."); i >= 0 && fileExtension(s[i+1:]) {
 		return false
@@ -220,6 +268,51 @@ func identifierShaped(s string) bool {
 		prev = r
 	}
 	return transitions > 0
+}
+
+// canonicalIdent normalizes snake_case, camelCase, PascalCase and kebab-case
+// identifiers to a lowercase separator-free form (e.g. "auto_summarize" and
+// "AutoSummarize" both yield "autosummarize").
+func canonicalIdent(s string) string {
+	toks := Tokenize(s)
+	if len(toks) == 0 {
+		return ""
+	}
+	return strings.Join(toks, "")
+}
+
+// identStyleVariants returns alternate casing forms (PascalCase, camelCase,
+// snake_case) for multi-token identifiers so cross-language queries can match
+// snake_case <-> CamelCase symbols via indexed lookups.
+func identStyleVariants(name string) []string {
+	toks := Tokenize(name)
+	if len(toks) < 2 {
+		return nil
+	}
+	var pascal, camel strings.Builder
+	for i, tok := range toks {
+		if tok == "" {
+			continue
+		}
+		runes := []rune(tok)
+		upper := string(unicode.ToUpper(runes[0])) + string(runes[1:])
+		pascal.WriteString(upper)
+		if i == 0 {
+			camel.WriteString(tok)
+		} else {
+			camel.WriteString(upper)
+		}
+	}
+	snake := strings.Join(toks, "_")
+	seen := map[string]bool{name: true}
+	var out []string
+	for _, v := range []string{pascal.String(), camel.String(), snake} {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func fileExtension(ext string) bool {
@@ -272,6 +365,7 @@ func refineHybrid(ctx context.Context, store graph.Store, query string, res *Hyb
 	}
 
 	pins := map[string]bool{}
+	normPins := map[string]bool{}
 	for _, id := range idents {
 		for _, n := range lookupExact(ctx, store, id) {
 			if n == nil || !acceptNode(n, opts) {
@@ -280,9 +374,16 @@ func refineHybrid(ctx context.Context, store graph.Store, query string, res *Hyb
 			hits = addHit(hits, Hit{Node: n})
 			pins[n.ID] = true
 		}
+		for _, n := range lookupNormalized(ctx, store, id) {
+			if n == nil || pins[n.ID] || !acceptNode(n, opts) {
+				continue
+			}
+			hits = addHit(hits, Hit{Node: n})
+			normPins[n.ID] = true
+		}
 	}
 
-	hits = scoreHits(hits, terms, shares, oldScore, pins)
+	hits = scoreHits(hits, terms, shares, oldScore, pins, normPins)
 	hits = collapseAndDiversify(hits)
 	if opts.MinScore > 0 {
 		kept := hits[:0]
@@ -383,7 +484,54 @@ func lookupExact(ctx context.Context, store graph.Store, ident string) []*graph.
 	return out
 }
 
-func scoreHits(hits []Hit, terms []string, shares, oldScore map[string]float64, pins map[string]bool) []Hit {
+func lookupNormalized(ctx context.Context, store graph.Store, ident string) []*graph.Node {
+	base := ident
+	if i := strings.LastIndex(ident, "."); i >= 0 && i < len(ident)-1 {
+		base = ident[i+1:]
+	}
+	variants := identStyleVariants(base)
+	if len(variants) == 0 {
+		return nil
+	}
+	var out []*graph.Node
+	seen := map[string]bool{}
+	if idx, ok := store.(whereNames); ok {
+		for _, v := range variants {
+			syms, err := idx.SymbolsNamed(ctx, v)
+			if err != nil {
+				continue
+			}
+			for _, e := range syms {
+				if e.NodeID == "" || seen[e.NodeID] {
+					continue
+				}
+				n, err := store.GetNode(ctx, e.NodeID)
+				if err != nil || n == nil || n.ID == "" {
+					continue
+				}
+				seen[n.ID] = true
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	for _, v := range variants {
+		nodes, err := store.QueryNodes(ctx, graph.NodeFilter{NamePattern: v})
+		if err != nil {
+			continue
+		}
+		for _, n := range nodes {
+			if n == nil || n.ID == "" || seen[n.ID] {
+				continue
+			}
+			seen[n.ID] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func scoreHits(hits []Hit, terms []string, shares, oldScore map[string]float64, pins, normPins map[string]bool) []Hit {
 	bm := bm25Scores(hits, terms)
 	path := make([]float64, len(hits))
 	var maxBM, maxPath float64
@@ -450,9 +598,13 @@ func scoreHits(hits []Hit, terms []string, shares, oldScore map[string]float64, 
 		// BM25 carries the synonym and stem evidence. The kit's score stays in
 		// the blend so a strong vector hit is not discarded, and it is no
 		// longer large enough to hide a name that actually says the query.
+		// Exact pins (+1.5) strictly outrank normalized matches (+0.4) because
+		// base score is in [0, 1].
 		score := 0.20*old + 0.50*bmN + 0.15*pathN + 0.15*rrfN
 		if pins[h.Node.ID] {
-			score += 1
+			score += 1.5
+		} else if normPins[h.Node.ID] {
+			score += 0.4
 		}
 		hits[i].Score = score
 	}
@@ -589,9 +741,22 @@ func nodeFields(n *graph.Node) (f struct {
 	}
 	f.doc = Tokenize(strings.TrimSpace(n.DocComment + " " + n.Signature))
 	if n.Properties != nil {
-		f.calls = Tokenize(n.Properties["unresolved_calls"])
+		for _, key := range []string{"path", "full_path", "http_method", "handler", "prefix", graph.PropArchRole} {
+			if v := n.Properties[key]; v != "" {
+				f.doc = append(f.doc, Tokenize(v)...)
+			}
+		}
+		for _, key := range []string{"unresolved_calls", "fields", "methods", "implements", "bases", "receiver", "class"} {
+			if v := n.Properties[key]; v != "" {
+				f.calls = append(f.calls, Tokenize(v)...)
+			}
+		}
 	}
-	f.dl = float64(len(f.name) + len(f.qual) + len(f.doc) + len(f.calls))
+	callsDL := len(f.calls)
+	if callsDL > 20 {
+		callsDL = 20
+	}
+	f.dl = float64(len(f.name) + len(f.qual) + len(f.doc) + callsDL)
 	return f
 }
 
@@ -627,6 +792,123 @@ type whereNames interface {
 
 type identQ struct {
 	full, name, qual string
+	canon            string
+	multi            bool
+}
+
+// forEachToken invokes fn for each lower-cased identifier/word token in s,
+// matching Tokenize's splitting rules without allocating a token slice.
+func forEachToken(s string, fn func(string)) {
+	if s == "" {
+		return
+	}
+	var buf [64]rune
+	cur := buf[:0]
+	flush := func() {
+		if len(cur) > 0 {
+			fn(strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	runes := []rune(s)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := cur[len(cur)-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+}
+
+type termMatcher struct {
+	nTerms      int
+	exact       map[string][]int
+	stem        map[string][]int
+	syn         map[string][]int
+	prefixTerms []struct {
+		prefix string
+		idx    int
+	}
+}
+
+func newTermMatcher(terms []string) *termMatcher {
+	m := &termMatcher{
+		nTerms: len(terms),
+		exact:  make(map[string][]int, len(terms)),
+		stem:   make(map[string][]int, len(terms)*2),
+		syn:    make(map[string][]int, len(terms)),
+	}
+	addIdx := func(mp map[string][]int, k string, idx int) {
+		if k == "" {
+			return
+		}
+		for _, old := range mp[k] {
+			if old == idx {
+				return
+			}
+		}
+		mp[k] = append(mp[k], idx)
+	}
+	for i, t := range terms {
+		addIdx(m.exact, t, i)
+		st := lightStem(t)
+		addIdx(m.stem, st, i)
+		// Silent-e pairing: "change" -> also index "chang" so "changing" matches.
+		if len(st) >= 5 && strings.HasSuffix(st, "e") {
+			addIdx(m.stem, st[:len(st)-1], i)
+		}
+		if len(st) >= 4 {
+			addIdx(m.stem, st+"e", i)
+		}
+		if cs := canonSynonym(t); cs != "" {
+			addIdx(m.syn, cs, i)
+		}
+		if cs := canonStemSynonym(st); cs != "" {
+			addIdx(m.syn, cs, i)
+		}
+		if len(st) >= 5 {
+			m.prefixTerms = append(m.prefixTerms, struct {
+				prefix string
+				idx    int
+			}{st, i})
+		}
+	}
+	return m
+}
+
+func (m *termMatcher) matchToken(tok string, hit func(idx int)) {
+	for _, idx := range m.exact[tok] {
+		hit(idx)
+	}
+	st := lightStem(tok)
+	for _, idx := range m.stem[st] {
+		hit(idx)
+	}
+	if cs := canonSynonym(tok); cs != "" {
+		for _, idx := range m.syn[cs] {
+			hit(idx)
+		}
+	}
+	if cs := canonStemSynonym(st); cs != "" {
+		for _, idx := range m.syn[cs] {
+			hit(idx)
+		}
+	}
+	if len(tok) >= 5 {
+		for _, p := range m.prefixTerms {
+			if strings.HasPrefix(tok, p.prefix) || strings.HasPrefix(p.prefix, tok) {
+				hit(p.idx)
+			}
+		}
+	}
 }
 
 // rankWhere scores a where question over the graph, not only the names the
@@ -637,21 +919,37 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 		return nil
 	}
 	byID := make(map[string]*graph.Node, len(nodes))
+	fileNodeByPath := make(map[string]*graph.Node)
 	for _, n := range nodes {
 		if n != nil && n.ID != "" {
 			byID[n.ID] = n
+			if n.Type == graph.NodeFile && n.FilePath != "" {
+				fileNodeByPath[n.FilePath] = n
+			}
 		}
 	}
 	for _, h := range res.Results {
 		if h.Node != nil && h.Node.ID != "" && byID[h.Node.ID] == nil {
 			byID[h.Node.ID] = h.Node
 			nodes = append(nodes, h.Node)
+			if h.Node.Type == graph.NodeFile && h.Node.FilePath != "" {
+				fileNodeByPath[h.Node.FilePath] = h.Node
+			}
 		}
 	}
+	fetched := 0
+	const maxFetchedNodes = 120
 	ensure := func(id string) *graph.Node {
+		if id == "" {
+			return nil
+		}
 		if n := byID[id]; n != nil {
 			return n
 		}
+		if fetched >= maxFetchedNodes {
+			return nil
+		}
+		fetched++
 		n, err := store.GetNode(ctx, id)
 		if err != nil || n == nil || n.ID == "" {
 			return nil
@@ -661,10 +959,17 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 		return n
 	}
 
-	asksCalls, asksTests, skipsTests, asksImpl := whereIntent(query)
+	asksCalls, asksTests, skipsTests, asksImpl, asksFlow := whereIntent(query)
+	allowTestExpand := asksTests && !skipsTests
+	// A test that calls the named identifier is a caller: "callers of X"
+	// counts it even though the question does not ask for tests.
+	allowTestCallers := allowTestExpand || (asksCalls && !skipsTests)
+	mixedCodeTests := allowTestExpand && QueryAsksCodeWithTests(query)
 	ids := parseIdents(idents)
 	defs := map[string]bool{}
+	normDefs := map[string]bool{}
 	callers := map[string]bool{}
+	normCallers := map[string]bool{}
 	mention := map[string]int{}
 	noteFile := func(path string) {
 		if path != "" {
@@ -672,107 +977,222 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 		}
 	}
 	for _, n := range nodes {
-		if !whereAccept(n, opts) {
+		if !whereAcceptForIntent(n, opts, allowTestExpand) {
 			continue
 		}
 		for _, iq := range ids {
 			if nodeNamesIdent(n, iq) && nodeQualOK(n, iq) {
 				defs[n.ID] = true
+			} else if iq.multi && nodeMatchesCanonIdent(n, iq) && nodeQualOK(n, iq) {
+				normDefs[n.ID] = true
 			}
 			if n.Properties != nil && iq.name != "" && listHas(n.Properties["unresolved_calls"], iq.name) && nodeQualOK(n, iq) {
-				callers[n.ID] = true
-				noteFile(n.FilePath)
-			}
-		}
-	}
-	if idx, ok := store.(whereNames); ok {
-		for _, iq := range ids {
-			for _, key := range []string{iq.name, iq.full} {
-				if key == "" {
-					continue
-				}
-				refs, err := idx.ReferencesTo(ctx, key)
-				if err != nil {
-					continue
-				}
-				for _, e := range refs {
-					if !refKindUseful(e.Kind) || !refMatches(e, iq) {
-						continue
-					}
-					if n := ensure(e.NodeID); n != nil && whereAccept(n, opts) {
-						callers[n.ID] = true
-						noteFile(n.FilePath)
-					}
-					noteFile(e.FilePath)
-				}
-				syms, err := idx.SymbolsNamed(ctx, key)
-				if err != nil {
-					continue
-				}
-				for _, e := range syms {
-					n := ensure(e.NodeID)
-					if n == nil || !whereAccept(n, opts) || !nodeNamesIdent(n, iq) {
-						continue
-					}
-					if iq.qual != "" && !refMatches(e, iq) && !nodeQualOK(n, iq) {
-						continue
-					}
-					defs[n.ID] = true
+				if !isTestNode(n) || allowTestCallers {
+					callers[n.ID] = true
 					noteFile(n.FilePath)
 				}
 			}
 		}
 	}
-
-	termsAll := append([]string{}, terms...)
-	seenTerm := map[string]bool{}
-	for _, t := range terms {
-		seenTerm[t] = true
-	}
-	for _, t := range extras {
-		if !seenTerm[t] {
-			seenTerm[t] = true
-			termsAll = append(termsAll, t)
+	if idx, ok := store.(whereNames); ok {
+		identLimit := len(ids)
+		if identLimit > 10 {
+			identLimit = 10
 		}
-	}
-	forms := map[string][]string{}
-	for _, t := range termsAll {
-		fs := []string{t}
-		if s := lightStem(t); s != t && len(s) >= 4 {
-			fs = append(fs, s)
-		}
-		forms[t] = fs
-	}
-
-	df := map[string]int{}
-	type matchedNode struct {
-		n    *graph.Node
-		hits int
-		rare bool
-	}
-	var matched []matchedNode
-	for _, n := range nodes {
-		if !whereAccept(n, opts) {
-			continue
-		}
-		blob := strings.ToLower(strings.Join([]string{n.Name, n.QualifiedName, n.FilePath, n.Signature, n.DocComment, prop(n, "unresolved_calls")}, " "))
-		hitsN := 0
-		for _, t := range termsAll {
-			ok := false
-			for _, f := range forms[t] {
-				if strings.Contains(blob, f) {
-					ok = true
-					break
+		for _, iq := range ids[:identLimit] {
+			seenKey := map[string]bool{}
+			for _, key := range []string{iq.name, iq.full} {
+				if key == "" || seenKey[key] {
+					continue
+				}
+				seenKey[key] = true
+				refs, err := idx.ReferencesTo(ctx, key)
+				if err == nil {
+					refCap := len(refs)
+					if refCap > 200 {
+						refCap = 200
+					}
+					for _, e := range refs[:refCap] {
+						if !refKindUseful(e.Kind) || !refMatches(e, iq) {
+							continue
+						}
+						if !allowTestCallers && isTestPath(e.FilePath) {
+							continue
+						}
+						if n := ensure(e.NodeID); n != nil && whereAcceptForIntent(n, opts, allowTestCallers) {
+							if !isTestNode(n) || allowTestCallers {
+								callers[n.ID] = true
+								noteFile(n.FilePath)
+							}
+						}
+						if !isTestPath(e.FilePath) || allowTestCallers {
+							noteFile(e.FilePath)
+						}
+					}
+				}
+				syms, err := idx.SymbolsNamed(ctx, key)
+				if err == nil {
+					for _, e := range syms {
+						n := ensure(e.NodeID)
+						if n == nil || !whereAcceptForIntent(n, opts, allowTestExpand) || !nodeNamesIdent(n, iq) {
+							continue
+						}
+						if iq.qual != "" && !refMatches(e, iq) && !nodeQualOK(n, iq) {
+							continue
+						}
+						defs[n.ID] = true
+						noteFile(n.FilePath)
+					}
 				}
 			}
-			if !ok {
-				continue
+			// Cross-style snake_case <-> CamelCase index lookups feed normDefs/normCallers
+			// only; they never earn the exact-pin bonus.
+			if iq.multi {
+				for _, variant := range identStyleVariants(iq.name) {
+					if seenKey[variant] {
+						continue
+					}
+					seenKey[variant] = true
+					vq := identQ{full: variant, name: variant, qual: iq.qual, canon: iq.canon, multi: true}
+					if syms, err := idx.SymbolsNamed(ctx, variant); err == nil {
+						for _, e := range syms {
+							n := ensure(e.NodeID)
+							if n == nil || defs[n.ID] || !whereAcceptForIntent(n, opts, allowTestExpand) {
+								continue
+							}
+							if iq.qual != "" && !refMatches(e, vq) && !nodeQualOK(n, iq) {
+								continue
+							}
+							normDefs[n.ID] = true
+							noteFile(n.FilePath)
+						}
+					}
+					if refs, err := idx.ReferencesTo(ctx, variant); err == nil {
+						refCap := len(refs)
+						if refCap > 100 {
+							refCap = 100
+						}
+						for _, e := range refs[:refCap] {
+							if !refKindUseful(e.Kind) {
+								continue
+							}
+							if !allowTestExpand && isTestPath(e.FilePath) {
+								continue
+							}
+							if n := ensure(e.NodeID); n != nil && !callers[n.ID] && whereAcceptForIntent(n, opts, allowTestExpand) {
+								if !isTestNode(n) || allowTestExpand {
+									normCallers[n.ID] = true
+									noteFile(n.FilePath)
+								}
+							}
+							if !isTestPath(e.FilePath) || allowTestExpand {
+								noteFile(e.FilePath)
+							}
+						}
+					}
+				}
 			}
-			hitsN++
-			df[t]++
 		}
-		if hitsN > 0 || defs[n.ID] || callers[n.ID] {
-			matched = append(matched, matchedNode{n, hitsN, defs[n.ID] || callers[n.ID]})
+	}
+	for id := range defs {
+		delete(normDefs, id)
+	}
+	for id := range callers {
+		delete(normCallers, id)
+	}
+
+	bmTerms := terms
+	if len(bmTerms) == 0 {
+		bmTerms = append([]string{}, extras...)
+	}
+	matcher := newTermMatcher(bmTerms)
+	useMask := len(bmTerms) <= 64
+
+	df := make([]int, len(bmTerms))
+	type matchedNode struct {
+		n        *graph.Node
+		hits     int
+		rare     bool
+		coreMask uint64
+		coreList []int
+	}
+	var matched []matchedNode
+	var allSeen, coreSeen []bool
+	if !useMask {
+		allSeen = make([]bool, len(bmTerms))
+		coreSeen = make([]bool, len(bmTerms))
+	}
+	for _, n := range nodes {
+		if !whereAcceptForIntent(n, opts, allowTestExpand) {
+			continue
+		}
+		var allMask, coreMask uint64
+		var coreList []int
+		hitsN := 0
+		if !useMask {
+			clear(allSeen)
+			clear(coreSeen)
+		}
+		mark := func(idx int, core bool) {
+			if useMask {
+				bit := uint64(1) << uint(idx)
+				if allMask&bit == 0 {
+					allMask |= bit
+					hitsN++
+					df[idx]++
+				}
+				if core {
+					coreMask |= bit
+				}
+			} else {
+				if !allSeen[idx] {
+					allSeen[idx] = true
+					hitsN++
+					df[idx]++
+				}
+				if core && !coreSeen[idx] {
+					coreSeen[idx] = true
+					coreList = append(coreList, idx)
+				}
+			}
+		}
+		scanField := func(s string, core bool) {
+			if s == "" {
+				return
+			}
+			forEachToken(s, func(tok string) {
+				matcher.matchToken(tok, func(idx int) {
+					mark(idx, core)
+				})
+			})
+		}
+		scanField(n.Name, true)
+		scanField(n.QualifiedName, true)
+		scanField(n.Package, true)
+		scanField(n.FilePath, true)
+		scanField(n.DocComment, true)
+		scanField(n.Signature, false)
+		if n.Properties != nil {
+			for _, key := range []string{"path", "full_path", "http_method", "handler", "prefix", graph.PropArchRole, "implements", "bases"} {
+				if v := n.Properties[key]; v != "" {
+					scanField(v, true)
+				}
+			}
+			for _, key := range []string{"unresolved_calls", "fields", "methods", "receiver", "class"} {
+				if v := n.Properties[key]; v != "" {
+					scanField(v, false)
+				}
+			}
+		}
+		pinned := defs[n.ID] || normDefs[n.ID] || callers[n.ID] || normCallers[n.ID]
+		if hitsN > 0 || pinned {
+			matched = append(matched, matchedNode{
+				n:        n,
+				hits:     hitsN,
+				rare:     pinned,
+				coreMask: coreMask,
+				coreList: coreList,
+			})
 		}
 	}
 	if len(matched) == 0 {
@@ -782,24 +1202,28 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	if rareCut < 40 {
 		rareCut = 40
 	}
+	var rareMask uint64
+	if useMask {
+		for idx, c := range df {
+			if c > 0 && c <= rareCut {
+				rareMask |= uint64(1) << uint(idx)
+			}
+		}
+	}
 	for i := range matched {
 		if matched[i].rare || matched[i].hits >= 2 {
 			continue
 		}
-		n := matched[i].n
-		blob := strings.ToLower(n.Name + " " + n.QualifiedName + " " + n.FilePath + " " + n.DocComment)
-		for _, t := range termsAll {
-			if df[t] == 0 || df[t] > rareCut {
-				continue
+		if useMask {
+			if matched[i].coreMask&rareMask != 0 {
+				matched[i].rare = true
 			}
-			for _, f := range forms[t] {
-				if strings.Contains(blob, f) {
+		} else {
+			for _, idx := range matched[i].coreList {
+				if df[idx] > 0 && df[idx] <= rareCut {
 					matched[i].rare = true
 					break
 				}
-			}
-			if matched[i].rare {
-				break
 			}
 		}
 	}
@@ -811,26 +1235,22 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	})
 	const candidateCap = 2500
 	hits := make([]Hit, 0, min(len(matched), candidateCap))
+	inHits := make(map[string]bool, min(len(matched), candidateCap))
 	for _, m := range matched {
-		if !m.rare && m.hits < 2 && !defs[m.n.ID] && !callers[m.n.ID] {
+		pinned := defs[m.n.ID] || normDefs[m.n.ID] || callers[m.n.ID] || normCallers[m.n.ID]
+		if !m.rare && m.hits < 2 && !pinned {
 			continue
 		}
-		if len(hits) >= candidateCap && !defs[m.n.ID] && !callers[m.n.ID] {
+		if len(hits) >= candidateCap && !pinned {
 			continue
 		}
 		hits = append(hits, Hit{Node: m.n})
+		inHits[m.n.ID] = true
 	}
 	if len(hits) == 0 {
 		return nil
 	}
 
-	bm := bm25Scores(hits, termsAll)
-	var maxBM float64
-	for _, h := range hits {
-		if h.Node != nil && bm[h.Node.ID] > maxBM {
-			maxBM = bm[h.Node.ID]
-		}
-	}
 	kitRank := map[string]int{}
 	rank := 0
 	for _, h := range res.Results {
@@ -844,67 +1264,194 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 		kitRank[h.Node.ID] = rank
 	}
 	kitTop := 1.0 / float64(rrfK+1)
-	var maxPath float64
-	pathScore := make([]float64, len(hits))
-	for i, h := range hits {
-		pathScore[i] = directoryPrior(h.Node, termsAll)
-		if pathScore[i] > maxPath {
-			maxPath = pathScore[i]
-		}
-	}
-	for i, h := range hits {
-		n := h.Node
-		if n == nil {
-			continue
-		}
-		bmN := 0.0
-		if maxBM > 0 {
-			bmN = bm[n.ID] / maxBM
-		}
-		pathN := 0.0
-		if maxPath > 0 {
-			pathN = pathScore[i] / maxPath
-		}
-		kitN := 0.0
-		if r := kitRank[n.ID]; r > 0 {
-			kitN = (1.0 / float64(rrfK+r)) / kitTop
-		}
-		score := 0.50*bmN + 0.15*pathN + 0.20*kitN
-		if defs[n.ID] {
-			score += 1
-		}
-		if callers[n.ID] {
-			if asksCalls {
-				score += 1.6
-			} else {
-				score += 0.45
+
+	flowBoost := map[string]float64{}
+	implBoost := map[string]float64{}
+	testBoost := map[string]float64{}
+	seedParents := map[string][]string{}
+
+	scoreAll := func(applyGraph bool) {
+		bm := bm25Scores(hits, bmTerms)
+		var maxBM float64
+		for _, h := range hits {
+			if h.Node != nil && bm[h.Node.ID] > maxBM {
+				maxBM = bm[h.Node.ID]
 			}
 		}
-		if asksImpl && mention[n.FilePath] > 0 && isDeclType(n.Type) {
-			score += 0.7
+		var maxPath float64
+		pathScore := make([]float64, len(hits))
+		for i, h := range hits {
+			pathScore[i] = directoryPrior(h.Node, bmTerms)
+			if pathScore[i] > maxPath {
+				maxPath = pathScore[i]
+			}
 		}
-		if asksTests && isTestPath(n.FilePath) {
-			score += 0.35
+		baseScores := make(map[string]float64, len(hits))
+		hasMentionImpl := make(map[string]bool)
+		for i, h := range hits {
+			n := h.Node
+			if n == nil {
+				continue
+			}
+			bmN := 0.0
+			if maxBM > 0 {
+				bmN = bm[n.ID] / maxBM
+			}
+			pathN := 0.0
+			if maxPath > 0 {
+				pathN = pathScore[i] / maxPath
+			}
+			kitN := 0.0
+			if r := kitRank[n.ID]; r > 0 {
+				kitN = (1.0 / float64(rrfK+r)) / kitTop
+			}
+			// Base score is in [0, 0.85]. Exact identifier pins (+1.50) sit in
+			// [1.50, 2.35], strictly above normalized matches (+0.45).
+			score := 0.50*bmN + 0.15*pathN + 0.20*kitN
+			switch {
+			case defs[n.ID]:
+				score += 1.50
+			case normDefs[n.ID]:
+				score += 0.45
+			}
+			if callers[n.ID] {
+				if asksCalls {
+					score += 2.0
+				} else {
+					score += 0.45
+				}
+			} else if normCallers[n.ID] {
+				if asksCalls {
+					score += 0.80
+				} else {
+					score += 0.30
+				}
+			}
+			if asksImpl && mention[n.FilePath] > 0 && isDeclType(n.Type) {
+				score += 0.70
+				hasMentionImpl[n.ID] = true
+			}
+			if allowTestExpand && !mixedCodeTests && isTestNode(n) {
+				score += 0.35
+			}
+			baseScores[n.ID] = score
+			if !applyGraph {
+				if skipsTests && isTestNode(n) {
+					score *= 0.2
+				} else if !allowTestExpand && isTestNode(n) && (!asksCalls || !callers[n.ID]) {
+					score *= 0.7
+				}
+				hits[i].Score = score
+			}
 		}
-		if skipsTests && isTestPath(n.FilePath) {
-			score *= 0.2
+		if applyGraph {
+			for i, h := range hits {
+				n := h.Node
+				if n == nil {
+					continue
+				}
+				base := baseScores[n.ID]
+				graphBoost := 0.0
+				if !defs[n.ID] {
+					if fb := flowBoost[n.ID]; fb > 0 {
+						if normDefs[n.ID] {
+							extra := fb * 0.25
+							if extra > 0.13 {
+								extra = 0.13
+							}
+							graphBoost += extra
+						} else {
+							if fb > 0.48 {
+								fb = 0.48
+							}
+							graphBoost += fb
+						}
+					}
+					if ib := implBoost[n.ID]; ib > 0 {
+						if asksImpl {
+							if hasMentionImpl[n.ID] {
+								if ib > 0.70 {
+									graphBoost += ib - 0.70
+								}
+							} else {
+								graphBoost += ib
+							}
+						} else if !normDefs[n.ID] {
+							graphBoost += ib
+						}
+					}
+					if allowTestExpand {
+						if tb := testBoost[n.ID]; tb > 0 {
+							graphBoost += tb
+						}
+					}
+				}
+				score := base
+				if graphBoost > 0 {
+					seedCeil := 0.0
+					hasSeed := false
+					for _, pid := range seedParents[n.ID] {
+						if ps, ok := baseScores[pid]; ok && (!hasSeed || ps > seedCeil) {
+							seedCeil = ps
+							hasSeed = true
+						}
+					}
+					if hasSeed {
+						// Harmonic saturation strictly below the best seed that
+						// produced this neighbour: never overtakes the seed and
+						// preserves strict monotonicity in both base and boost.
+						capScore := seedCeil - 0.01
+						if base < capScore {
+							gap := capScore - base
+							score = base + (graphBoost*gap)/(graphBoost+gap)
+						}
+					} else {
+						score = base + graphBoost
+					}
+				}
+				if skipsTests && isTestNode(n) {
+					score *= 0.2
+				} else if !allowTestExpand && isTestNode(n) && (!asksCalls || !callers[n.ID]) {
+					score *= 0.7
+				}
+				hits[i].Score = score
+			}
 		}
-		hits[i].Score = score
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].Score != hits[j].Score {
+				return hits[i].Score > hits[j].Score
+			}
+			idi, idj := "", ""
+			if hits[i].Node != nil {
+				idi = hits[i].Node.ID
+			}
+			if hits[j].Node != nil {
+				idj = hits[j].Node.ID
+			}
+			return idi < idj
+		})
 	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].Score != hits[j].Score {
-			return hits[i].Score > hits[j].Score
-		}
-		idi, idj := "", ""
-		if hits[i].Node != nil {
-			idi = hits[i].Node.ID
-		}
-		if hits[j].Node != nil {
-			idj = hits[j].Node.ID
-		}
-		return idi < idj
-	})
+
+	// Phase 1: initial lexical + BM25 + path + kit + pin ranking.
+	scoreAll(false)
+
+	// Phase 2: bounded 1-hop graph expansion from top-k non-test seeds (k <= 12).
+	added := expandWhereGraph(
+		ctx, store, query, hits, inHits, fileNodeByPath, ensure, opts,
+		defs, callers, asksCalls, allowTestExpand, skipsTests, asksImpl, asksFlow,
+		flowBoost, implBoost, testBoost, seedParents,
+	)
+	if len(added) > 0 {
+		hits = append(hits, added...)
+	}
+	if len(added) > 0 || len(flowBoost) > 0 || len(implBoost) > 0 || len(testBoost) > 0 {
+		scoreAll(true)
+	}
+
 	hits = collapseAndDiversify(hits)
+	if mixedCodeTests {
+		hits = balanceMixedTestFiles(hits, 10)
+	}
 	ranked := len(hits)
 	limit := opts.Limit
 	if limit <= 0 {
@@ -919,11 +1466,498 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	return &out
 }
 
-func whereIntent(query string) (calls, tests, skipTests, impl bool) {
-	skipTests = strings.Contains(strings.ToLower(query), "non-test") || strings.Contains(strings.ToLower(query), "non test")
+// expandWhereGraph follows bounded 1-hop edges from at most 12 top-ranked
+// non-test seeds (Calls, Exposes, Consumes, Implements, Tests, and bounded
+// ReferencesTo on distinctive symbols) without scanning the graph.
+// Test-file expansion is strictly gated on allowTestExpand, high fan-out test
+// files and hub code nodes are down-weighted by inverse degree, and seed
+// parentage is recorded so expanded neighbours never outrank their seed.
+func expandWhereGraph(
+	ctx context.Context,
+	store graph.Store,
+	query string,
+	hits []Hit,
+	inHits map[string]bool,
+	fileNodeByPath map[string]*graph.Node,
+	ensure func(string) *graph.Node,
+	opts HybridOptions,
+	defs, callers map[string]bool,
+	asksCalls, allowTestExpand, skipsTests, asksImpl, asksFlow bool,
+	flowBoost, implBoost, testBoost map[string]float64,
+	seedParents map[string][]string,
+) []Hit {
+	const (
+		maxSeeds        = 12
+		maxDefSeeds     = 6
+		maxFileLookups  = 10
+		maxRefSeeds     = 4
+		maxDegreeChecks = 40
+	)
+	type seedItem struct {
+		node   *graph.Node
+		isDef  bool
+		weight float64
+		rank   int
+	}
+	var seeds []seedItem
+	seedSeen := map[string]bool{}
+	perFile := map[string]int{}
+	// First, take up to maxDefSeeds pinned non-test definitions in score order.
+	for _, h := range hits {
+		if len(seeds) >= maxDefSeeds {
+			break
+		}
+		n := h.Node
+		if n == nil || !defs[n.ID] || seedSeen[n.ID] || isTestNode(n) {
+			continue
+		}
+		seedSeen[n.ID] = true
+		if n.FilePath != "" {
+			perFile[n.FilePath]++
+		}
+		seeds = append(seeds, seedItem{node: n, isDef: true, weight: 1.0, rank: len(seeds)})
+	}
+	// Fill remaining seed slots with top diverse non-test candidates.
+	for _, h := range hits {
+		if len(seeds) >= maxSeeds {
+			break
+		}
+		n := h.Node
+		if n == nil || seedSeen[n.ID] || isTestNode(n) {
+			continue
+		}
+		if n.FilePath != "" && perFile[n.FilePath] >= 2 {
+			continue
+		}
+		seedSeen[n.ID] = true
+		if n.FilePath != "" {
+			perFile[n.FilePath]++
+		}
+		r := len(seeds)
+		w := 1.0 - float64(r)*0.04
+		if w < 0.45 {
+			w = 0.45
+		}
+		seeds = append(seeds, seedItem{node: n, isDef: defs[n.ID], weight: w, rank: r})
+	}
+	if len(seeds) == 0 {
+		return nil
+	}
+
+	var added []Hit
+	addBoost := func(mp map[string]float64, id, seedID string, val, capVal float64) {
+		if val <= 0 {
+			return
+		}
+		cur := mp[id]
+		if cur == 0 {
+			cur = val
+		} else {
+			if val > cur {
+				cur = val + 0.06
+			} else {
+				cur += 0.06
+			}
+		}
+		if cur > capVal {
+			cur = capVal
+		}
+		mp[id] = cur
+		if seedID != "" && seedID != id {
+			dup := false
+			for _, old := range seedParents[id] {
+				if old == seedID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seedParents[id] = append(seedParents[id], seedID)
+			}
+		}
+	}
+	acceptNeighbor := func(id string) *graph.Node {
+		nb := ensure(id)
+		if nb == nil || !whereAcceptForIntent(nb, opts, allowTestExpand) {
+			return nil
+		}
+		if isTestNode(nb) && !allowTestExpand {
+			return nil
+		}
+		if !inHits[nb.ID] {
+			inHits[nb.ID] = true
+			added = append(added, Hit{Node: nb})
+		}
+		return nb
+	}
+
+	degreeChecks := 0
+	testFanoutCache := map[string]float64{}
+	codeDegCache := map[string]float64{}
+	testFanoutWeight := func(nb, seed *graph.Node) float64 {
+		baseW, ok := testFanoutCache[nb.ID]
+		if !ok {
+			deg := 0
+			if degreeChecks < maxDegreeChecks {
+				degreeChecks++
+				targets := map[string]bool{}
+				if edges, err := store.GetEdges(ctx, nb.ID, graph.EdgeCalls); err == nil {
+					for _, e := range edges {
+						if e.SourceID == nb.ID && e.TargetID != nb.ID {
+							targets[e.TargetID] = true
+						}
+					}
+				}
+				if edges, err := store.GetEdges(ctx, nb.ID, graph.EdgeTests); err == nil {
+					for _, e := range edges {
+						if e.SourceID == nb.ID && e.TargetID != nb.ID {
+							targets[e.TargetID] = true
+						}
+					}
+				}
+				deg = len(targets)
+			}
+			if deg == 0 && nb.Properties != nil && nb.Properties["unresolved_calls"] != "" {
+				for _, part := range strings.Split(nb.Properties["unresolved_calls"], ",") {
+					if strings.TrimSpace(part) != "" {
+						deg++
+					}
+				}
+			}
+			baseW = 1.0
+			if deg > 4 {
+				baseW = 1.0 / (1.0 + math.Log2(float64(deg)/4.0))
+			}
+			if !asksCalls && isHubTestPath(nb.FilePath, query) {
+				baseW *= 0.45
+			}
+			testFanoutCache[nb.ID] = baseW
+		}
+		w := baseW
+		if seed != nil && seed.FilePath != "" && nb.FilePath != "" {
+			if filepath.Dir(filepath.ToSlash(nb.FilePath)) != filepath.Dir(filepath.ToSlash(seed.FilePath)) {
+				w *= 0.65
+			}
+		}
+		return w
+	}
+	codeDegreeWeight := func(nb *graph.Node, incoming bool) float64 {
+		key := nb.ID + ":out"
+		if incoming {
+			key = nb.ID + ":in"
+		}
+		if w, ok := codeDegCache[key]; ok {
+			return w
+		}
+		w := 1.0
+		if degreeChecks < maxDegreeChecks {
+			degreeChecks++
+			if edges, err := store.GetEdges(ctx, nb.ID, graph.EdgeCalls); err == nil {
+				seen := map[string]bool{}
+				for _, e := range edges {
+					if incoming {
+						if e.TargetID == nb.ID && e.SourceID != nb.ID {
+							seen[e.SourceID] = true
+						}
+					} else {
+						if e.SourceID == nb.ID && e.TargetID != nb.ID {
+							seen[e.TargetID] = true
+						}
+					}
+				}
+				if deg := len(seen); deg > 8 {
+					w = 1.0 / (1.0 + math.Log2(float64(deg)/8.0))
+				}
+			}
+		}
+		codeDegCache[key] = w
+		return w
+	}
+
+	checkedFiles := map[string]bool{}
+	fileLookups := 0
+	refLookups := 0
+	refStore, hasRefs := store.(whereNames)
+
+	for _, s := range seeds {
+		n := s.node
+		// 1. EdgeCalls (bounded fan-out).
+		// Implementors queries without flow/call/test intent skip call expansion
+		// so original implementors stay strictly above non-implementor callers.
+		if !asksImpl || asksFlow || asksCalls || allowTestExpand {
+			if edges, err := store.GetEdges(ctx, n.ID, graph.EdgeCalls); err == nil && len(edges) > 0 {
+				edgeCap := 40
+				if s.isDef && (asksCalls || allowTestExpand || asksFlow) {
+					edgeCap = 60
+				}
+				if len(edges) <= edgeCap {
+					for _, e := range edges {
+						if e.SourceID == n.ID && e.TargetID != n.ID {
+							// Outgoing call: seed -> callee (never expand to tests).
+							if !asksFlow && (!s.isDef || asksImpl) {
+								continue
+							}
+							if asksFlow && s.rank >= 10 && !s.isDef {
+								continue
+							}
+							nb := acceptNeighbor(e.TargetID)
+							if nb == nil || isTestNode(nb) {
+								continue
+							}
+							dw := codeDegreeWeight(nb, true)
+							b := 0.28 * s.weight * dw
+							if asksFlow || s.isDef {
+								b = 0.36 * s.weight * dw
+								if nb.Package != "" && n.Package != "" && nb.Package != n.Package {
+									b += 0.06 * dw
+								} else if nb.FilePath != "" && n.FilePath != "" && filepath.Dir(nb.FilePath) != filepath.Dir(n.FilePath) {
+									b += 0.04 * dw
+								}
+							}
+							addBoost(flowBoost, nb.ID, n.ID, b, 0.45)
+						} else if e.TargetID == n.ID && e.SourceID != n.ID {
+							// Incoming call: caller -> seed.
+							nb := acceptNeighbor(e.SourceID)
+							if nb == nil {
+								continue
+							}
+							if s.isDef && asksCalls && (!isTestNode(nb) || allowTestExpand) {
+								callers[nb.ID] = true
+							}
+							if isTestNode(nb) {
+								if !allowTestExpand {
+									continue
+								}
+								fw := testFanoutWeight(nb, n)
+								tb := 0.55 * s.weight * fw
+								if s.isDef {
+									tb = 0.95 * s.weight * fw
+								}
+								if asksImpl {
+									tb *= 0.55
+								}
+								addBoost(testBoost, nb.ID, n.ID, tb, 1.10)
+								continue
+							}
+							if !asksFlow && (!s.isDef || asksImpl) && (asksImpl || s.rank >= 4) {
+								continue
+							}
+							dw := codeDegreeWeight(nb, false)
+							b := 0.15 * s.weight * dw
+							if asksFlow || s.isDef {
+								b = 0.32 * s.weight * dw
+							} else if n.FilePath != "" && nb.FilePath != "" && filepath.Dir(filepath.ToSlash(nb.FilePath)) == filepath.Dir(filepath.ToSlash(n.FilePath)) {
+								b = 0.26 * s.weight * dw
+							}
+							addBoost(flowBoost, nb.ID, n.ID, b, 0.45)
+						}
+					}
+				}
+			}
+		}
+
+		// 2. EdgeExposes & EdgeConsumes (cross-service API boundaries).
+		for _, et := range []graph.EdgeType{graph.EdgeExposes, graph.EdgeConsumes} {
+			edges, err := store.GetEdges(ctx, n.ID, et)
+			if err != nil || len(edges) == 0 || len(edges) > 40 {
+				continue
+			}
+			for _, e := range edges {
+				otherID := e.TargetID
+				if otherID == n.ID {
+					otherID = e.SourceID
+				}
+				if otherID == n.ID {
+					continue
+				}
+				nb := acceptNeighbor(otherID)
+				if nb == nil {
+					continue
+				}
+				b := 0.35 * s.weight
+				if asksFlow {
+					b = 0.45 * s.weight
+				}
+				addBoost(flowBoost, nb.ID, n.ID, b, 0.48)
+			}
+		}
+
+		// 3. EdgeImplements (implementors and impact queries).
+		if asksImpl || s.isDef {
+			if edges, err := store.GetEdges(ctx, n.ID, graph.EdgeImplements); err == nil && len(edges) > 0 && len(edges) <= 60 {
+				for _, e := range edges {
+					if e.TargetID != n.ID || e.SourceID == n.ID {
+						continue
+					}
+					nb := acceptNeighbor(e.SourceID)
+					if nb == nil {
+						continue
+					}
+					if asksImpl {
+						ib := 0.80 * s.weight
+						if s.isDef {
+							ib = 1.10 * s.weight
+						}
+						addBoost(implBoost, nb.ID, n.ID, ib, 1.20)
+					} else {
+						addBoost(implBoost, nb.ID, n.ID, 0.35*s.weight, 0.42)
+					}
+				}
+			}
+		}
+
+		// 4. EdgeTests (symbol-level and file-level coverage for test queries).
+		if allowTestExpand {
+			if edges, err := store.GetEdges(ctx, n.ID, graph.EdgeTests); err == nil && len(edges) > 0 && len(edges) <= 60 {
+				for _, e := range edges {
+					if e.TargetID != n.ID || e.SourceID == n.ID {
+						continue
+					}
+					nb := acceptNeighbor(e.SourceID)
+					if nb == nil {
+						continue
+					}
+					fw := testFanoutWeight(nb, n)
+					tb := 0.65 * s.weight * fw
+					if s.isDef {
+						tb = 1.05 * s.weight * fw
+					}
+					if asksImpl {
+						tb *= 0.55
+					}
+					addBoost(testBoost, nb.ID, n.ID, tb, 1.15)
+				}
+			}
+			// Follow file-level EdgeTests (e.g. TestFile -> File in Python/TS/Go).
+			if n.FilePath != "" && !checkedFiles[n.FilePath] && fileLookups < maxFileLookups {
+				checkedFiles[n.FilePath] = true
+				fileLookups++
+				fn := fileNodeByPath[n.FilePath]
+				if fn == nil {
+					if fns, err := store.QueryNodes(ctx, graph.NodeFilter{FilePath: n.FilePath, Type: graph.NodeFile}); err == nil && len(fns) > 0 {
+						fn = fns[0]
+					}
+				}
+				if fn != nil && fn.ID != n.ID {
+					if edges, err := store.GetEdges(ctx, fn.ID, graph.EdgeTests); err == nil && len(edges) > 0 && len(edges) <= 40 {
+						for _, e := range edges {
+							if e.TargetID != fn.ID || e.SourceID == fn.ID {
+								continue
+							}
+							nb := acceptNeighbor(e.SourceID)
+							if nb == nil {
+								continue
+							}
+							fw := testFanoutWeight(nb, n)
+							tb := 0.60 * s.weight * fw
+							if s.isDef {
+								tb = 0.95 * s.weight * fw
+							}
+							if asksImpl {
+								tb *= 0.55
+							}
+							addBoost(testBoost, nb.ID, n.ID, tb, 1.15)
+						}
+					}
+				}
+			}
+		}
+
+		// 5. Bounded ReferencesTo for top distinctive non-generic symbol seeds
+		// (e.g. constants like PropIsTranscript or EdgeDuplicateOf whose readers
+		// aren't connected by EdgeCalls). Skipped on pure implementor queries.
+		if hasRefs && (!asksImpl || asksFlow) && s.rank < 4 && refLookups < maxRefSeeds && !s.isDef && len(n.Name) >= 5 && !isGenericSymbolName(n.Name) && n.Type != graph.NodeFile && n.Type != graph.NodeTestFile {
+			refLookups++
+			if refs, err := refStore.ReferencesTo(ctx, n.Name); err == nil && len(refs) > 0 && len(refs) <= 25 {
+				for _, e := range refs {
+					if !refKindUseful(e.Kind) || e.NodeID == "" || e.NodeID == n.ID {
+						continue
+					}
+					if !allowTestExpand && isTestPath(e.FilePath) {
+						continue
+					}
+					nb := acceptNeighbor(e.NodeID)
+					if nb == nil {
+						continue
+					}
+					if isTestNode(nb) {
+						if !allowTestExpand {
+							continue
+						}
+						fw := testFanoutWeight(nb, n)
+						tb := 0.55 * s.weight * fw
+						if asksImpl {
+							tb *= 0.55
+						}
+						addBoost(testBoost, nb.ID, n.ID, tb, 1.10)
+					} else {
+						dw := codeDegreeWeight(nb, false)
+						addBoost(flowBoost, nb.ID, n.ID, 0.25*s.weight*dw, 0.35)
+					}
+				}
+			}
+		}
+	}
+	return added
+}
+
+func isHubTestPath(path, query string) bool {
+	if path == "" {
+		return false
+	}
+	lowQ := strings.ToLower(query)
+	for _, seg := range strings.Split(strings.ToLower(filepath.ToSlash(path)), "/") {
+		switch seg {
+		case "e2e", "bench", "benchmarks", "integration":
+			if !strings.Contains(lowQ, seg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGenericSymbolName(name string) bool {
+	switch strings.ToLower(name) {
+	case "close", "start", "stop", "parse", "write", "store", "index",
+		"error", "string", "value", "state", "status", "check", "match",
+		"matches", "handle", "handler", "execute", "create", "update",
+		"delete", "remove", "build", "render", "format", "config", "options",
+		"client", "server", "helper", "default", "context", "result",
+		"response", "request", "logger", "setup", "reset", "clear", "flush",
+		"clone", "merge", "split", "encode", "decode", "marshal", "unmarshal",
+		"register", "apply", "query", "search", "process", "validate":
+		return true
+	default:
+		return false
+	}
+}
+
+func whereIntent(query string) (calls, tests, skipTests, impl, flow bool) {
+	low := strings.ToLower(query)
+	for _, phrase := range []string{
+		"non-test", "non test", "outside tests", "outside test",
+		"excluding tests", "exclude tests", "without tests", "without test",
+		"except tests", "not tests",
+	} {
+		if strings.Contains(low, phrase) {
+			skipTests = true
+			break
+		}
+	}
 	calls = hasWordPrefix(query, "call")
 	tests = !skipTests && hasWordPrefix(query, "test")
 	impl = hasWordPrefix(query, "implement")
+	if strings.Contains(low, "end-to-end") || strings.Contains(low, "end to end") {
+		flow = true
+	} else {
+		for _, stem := range []string{"trace", "flow", "pipeline", "stage", "lifecycle", "expose", "consume", "endpoint", "route", "handoff", "downstream", "upstream"} {
+			if hasWordPrefix(query, stem) {
+				flow = true
+				break
+			}
+		}
+	}
 	return
 }
 
@@ -936,6 +1970,149 @@ func hasWordPrefix(query, stem string) bool {
 		}
 	}
 	return false
+}
+
+// QueryAsksTests reports whether the query asks for tests (and does not
+// explicitly exclude them).
+func QueryAsksTests(query string) bool {
+	_, tests, skipTests, _, _ := whereIntent(query)
+	return tests && !skipTests
+}
+
+// QueryAsksCodeWithTests reports whether a query that asks for tests is also
+// asking about production code behavior, locations, implementations, or callers
+// (e.g. "Where does X handle Y, how does it rebuild, and which test covers it?"),
+// as opposed to a pure test-discovery query ("Which tests cover X?").
+func QueryAsksCodeWithTests(query string) bool {
+	_, tests, skipTests, asksImpl, asksFlow := whereIntent(query)
+	if !tests || skipTests {
+		return false
+	}
+	words := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	norm := " " + strings.Join(words, " ") + " "
+	hasCodeClause := false
+	for _, phrase := range []string{
+		" call site ", " call sites ", " who calls ", " what calls ",
+		" which callers ", " callers of ",
+		" and which test", " and what test", " and from test", " plus test",
+		" how does ", " how do ", " how is ", " how are ",
+	} {
+		if strings.Contains(norm, phrase) {
+			hasCodeClause = true
+			break
+		}
+	}
+	if !hasCodeClause && strings.Contains(norm, " including ") && strings.Contains(norm, " test") {
+		hasCodeClause = true
+	}
+	if !hasCodeClause {
+		for _, phrase := range []string{" where does ", " where do ", " where is ", " where are "} {
+			rest := norm
+			for {
+				idx := strings.Index(rest, phrase)
+				if idx < 0 {
+					break
+				}
+				after := rest[idx+len(phrase):]
+				if !strings.HasPrefix(after, "the test") &&
+					!strings.HasPrefix(after, "test") &&
+					!strings.HasPrefix(after, "unit test") &&
+					!strings.HasPrefix(after, "integration test") {
+					hasCodeClause = true
+					break
+				}
+				rest = after
+			}
+			if hasCodeClause {
+				break
+			}
+		}
+	}
+	if hasCodeClause {
+		return true
+	}
+	// Queries that open by asking for tests ("which tests cover the sync pipeline?")
+	// are pure test queries even when the subject contains words like "pipeline"
+	// or "implementation".
+	for _, lead := range []string{
+		" which test", " what test", " tests for ", " test for ",
+		" find test", " list test", " unit test", " integration test",
+		" which unit test", " which integration test", " which golden ",
+	} {
+		if strings.HasPrefix(norm, lead) {
+			return false
+		}
+	}
+	return asksImpl || asksFlow
+}
+
+// balanceMixedTestFiles ensures that for a mixed code+test query, test files
+// occupy at most half of the top `window` distinct files so production code
+// answers are not crowded out by tests. Deferred test files remain immediately
+// after the window, and if fewer than window-maxTests non-test files exist,
+// deferred test files backfill the remaining slots.
+func balanceMixedTestFiles(hits []Hit, window int) []Hit {
+	if window < 2 || len(hits) == 0 {
+		return hits
+	}
+	type fileGroup struct {
+		key  string
+		test bool
+		hits []Hit
+	}
+	var groups []*fileGroup
+	byKey := map[string]*fileGroup{}
+	for _, h := range hits {
+		if h.Node == nil {
+			continue
+		}
+		k := "i:" + h.Node.ID
+		if h.Node.FilePath != "" {
+			k = "p:" + h.Node.FilePath
+		}
+		g := byKey[k]
+		if g == nil {
+			g = &fileGroup{key: k, test: isTestNode(h.Node)}
+			byKey[k] = g
+			groups = append(groups, g)
+		}
+		g.hits = append(g.hits, h)
+	}
+	maxTests := window / 2
+	var top, deferred []*fileGroup
+	tests := 0
+	for _, g := range groups {
+		if len(top) < window {
+			if g.test && tests >= maxTests {
+				deferred = append(deferred, g)
+				continue
+			}
+			if g.test {
+				tests++
+			}
+			top = append(top, g)
+			continue
+		}
+		deferred = append(deferred, g)
+	}
+	if len(top) < window && len(deferred) > 0 {
+		need := window - len(top)
+		if need > len(deferred) {
+			need = len(deferred)
+		}
+		top = append(top, deferred[:need]...)
+		deferred = deferred[need:]
+	}
+	out := make([]Hit, 0, len(hits))
+	for _, g := range top {
+		out = append(out, g.hits...)
+	}
+	for _, g := range deferred {
+		out = append(out, g.hits...)
+	}
+	return out
 }
 
 func parseIdents(idents []string) []identQ {
@@ -952,6 +2129,8 @@ func parseIdents(idents []string) []identQ {
 			iq.qual = id[:i]
 			iq.name = id[i+1:]
 		}
+		iq.canon = canonicalIdent(iq.name)
+		iq.multi = len(Tokenize(iq.name)) >= 2
 		out = append(out, iq)
 	}
 	return out
@@ -965,6 +2144,21 @@ func nodeNamesIdent(n *graph.Node, iq identQ) bool {
 		return true
 	}
 	return iq.name != "" && strings.HasSuffix(n.QualifiedName, "."+iq.name)
+}
+
+func nodeMatchesCanonIdent(n *graph.Node, iq identQ) bool {
+	if n == nil || iq.canon == "" {
+		return false
+	}
+	if canonicalIdent(n.Name) == iq.canon {
+		return true
+	}
+	if i := strings.LastIndex(n.QualifiedName, "."); i >= 0 && i < len(n.QualifiedName)-1 {
+		if canonicalIdent(n.QualifiedName[i+1:]) == iq.canon {
+			return true
+		}
+	}
+	return false
 }
 
 func nodeQualOK(n *graph.Node, iq identQ) bool {
@@ -1025,7 +2219,7 @@ func prop(n *graph.Node, key string) string {
 	return n.Properties[key]
 }
 
-func whereAccept(n *graph.Node, opts HybridOptions) bool {
+func whereAcceptForIntent(n *graph.Node, opts HybridOptions, allowTestFiles bool) bool {
 	if n == nil {
 		return false
 	}
@@ -1034,6 +2228,14 @@ func whereAccept(n *graph.Node, opts HybridOptions) bool {
 		graph.NodeInterface, graph.NodeEnum, graph.NodeType_, graph.NodeConstant,
 		graph.NodeVariable, graph.NodeTestFunction, graph.NodeFile,
 		graph.NodeAPIEndpoint, graph.NodeService, graph.NodeDBModel:
+	case graph.NodeTestFile:
+		if !allowTestFiles {
+			return false
+		}
+	case graph.NodeDependency:
+		if prop(n, "kind") != "api_call" {
+			return false
+		}
 	default:
 		return false
 	}
@@ -1049,18 +2251,51 @@ func isDeclType(t graph.NodeType) bool {
 	}
 }
 
+func isTestNode(n *graph.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type == graph.NodeTestFunction || n.Type == graph.NodeTestFile {
+		return true
+	}
+	return isTestPath(n.FilePath)
+}
+
 func isTestPath(path string) bool {
 	path = filepath.ToSlash(path)
 	base := path
 	if i := strings.LastIndex(path, "/"); i >= 0 {
 		base = path[i+1:]
 	}
-	if strings.HasSuffix(base, "_test.go") {
+	low := strings.ToLower(base)
+	switch {
+	case strings.HasSuffix(low, "_test.go"),
+		strings.HasSuffix(low, "_test.py"),
+		strings.HasPrefix(low, "test_") && strings.HasSuffix(low, ".py"),
+		strings.Contains(low, ".test."),
+		strings.Contains(low, ".spec."),
+		strings.HasSuffix(low, "_spec.rb"),
+		strings.HasSuffix(low, "_test.rb"),
+		strings.HasPrefix(low, "test_") && strings.HasSuffix(low, ".rb"),
+		strings.HasSuffix(low, "_test.rs"),
+		strings.HasPrefix(low, "test_") && strings.HasSuffix(low, ".rs"):
 		return true
+	case strings.HasSuffix(base, ".java"):
+		stem := strings.TrimSuffix(base, ".java")
+		if strings.HasSuffix(stem, "Test") || strings.HasSuffix(stem, "Tests") ||
+			strings.HasPrefix(stem, "Test") || strings.HasSuffix(stem, "IT") {
+			return true
+		}
+	case strings.HasSuffix(base, ".cs"):
+		stem := strings.TrimSuffix(base, ".cs")
+		if strings.HasSuffix(stem, "Test") || strings.HasSuffix(stem, "Tests") ||
+			strings.HasPrefix(stem, "Test") {
+			return true
+		}
 	}
-	for _, seg := range strings.Split(path, "/") {
+	for _, seg := range strings.Split(strings.ToLower(path), "/") {
 		switch seg {
-		case "testdata", "test", "tests", "testing":
+		case "testdata", "test", "tests", "testing", "__tests__", "spec", "specs":
 			return true
 		}
 	}

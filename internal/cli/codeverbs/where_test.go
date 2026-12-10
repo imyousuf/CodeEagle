@@ -419,6 +419,228 @@ func TestWhereNamedDocCanLead(t *testing.T) {
 	}
 }
 
+func TestWhereDocumentWordStaysCodeFirst(t *testing.T) {
+	if queryNamesDoc("Where is a meeting transcript marked as an ordinary document during indexing?") {
+		t.Fatal("queryNamesDoc treated domain word 'document' as a doc request")
+	}
+	if queryNamesDoc("How are documents synced?") {
+		t.Fatal("queryNamesDoc treated domain word 'documents' as a doc request")
+	}
+	if !queryNamesDoc("where is the README for sync") {
+		t.Fatal("queryNamesDoc missed 'README'")
+	}
+	code := &graph.Node{
+		ID: "prop", Type: graph.NodeConstant, Name: "PropIsTranscript",
+		FilePath: "pkg/kit/graph/schema.go", Line: 154,
+		DocComment: "PropIsTranscript marks a document that is also a meeting transcript.",
+	}
+	doc := &graph.Node{
+		ID: "doc", Type: graph.NodeDocument, Name: "Transcript docs",
+		FilePath: "docs/transcripts.md", Line: 1,
+		DocComment: "Transcripts are indexed as an ordinary document.",
+	}
+	keyword := []search.Hit{{Node: code}}
+	for i := 0; i < 8; i++ {
+		keyword = append(keyword, search.Hit{Node: &graph.Node{
+			ID: fmt.Sprintf("p%d", i), Type: graph.NodeFunction, Name: fmt.Sprintf("Helper%d", i),
+			FilePath: fmt.Sprintf("internal/p%d.go", i), Line: 1,
+		}})
+	}
+	keyword = append(keyword, search.Hit{Node: doc})
+	got := fuseWhereRanks(keyword, []search.Hit{{Node: doc}, {Node: code}}, "Where is a transcript marked as an ordinary document?", 10)
+	files := firstFiles(got, 10)
+	if len(files) == 0 || files[0] != code.FilePath {
+		t.Fatalf("top files = %v, want %s first", files, code.FilePath)
+	}
+}
+
+func TestWhereSparseKeywordFillsWithCodeVectors(t *testing.T) {
+	keyword := []search.Hit{{Node: &graph.Node{
+		ID: "k0", Type: graph.NodeFunction, Name: "OnlyHit", FilePath: "internal/only.go", Line: 1,
+	}}}
+	var vecs []search.Hit
+	for i := 0; i < 8; i++ {
+		typ := graph.NodeFunction
+		switch i {
+		case 0:
+			typ = graph.NodeConstant
+		case 1:
+			typ = graph.NodeDBModel
+		}
+		vecs = append(vecs, search.Hit{Node: &graph.Node{
+			ID: fmt.Sprintf("v%d", i), Type: typ, Name: fmt.Sprintf("Vec%d", i),
+			FilePath: fmt.Sprintf("internal/v%d.go", i), Line: 1,
+		}})
+	}
+	got := fuseWhereRanks(keyword, vecs, "where is billing handled", 10)
+	files := firstFiles(got, 10)
+	if len(files) != 9 {
+		t.Fatalf("sparse keyword + 8 code vectors produced %d files (%v), want 9", len(files), files)
+	}
+	if files[0] != "internal/only.go" {
+		t.Fatalf("keyword winner moved: %v", files)
+	}
+}
+
+func TestWhereExactIdentifierOutranksNormalizedMatch(t *testing.T) {
+	ctx := context.Background()
+	store := whereStore(t)
+	exact := &graph.Node{
+		ID: "exact", Type: graph.NodeFunction, Name: "AutoSummarize",
+		FilePath: "internal/other/exact.go", Line: 10,
+	}
+	normalized := &graph.Node{
+		ID: "norm", Type: graph.NodeFunction, Name: "auto_summarize",
+		FilePath: "internal/agents/auto_summarize.go", Line: 20,
+		DocComment: "auto summarize agents configuration option",
+	}
+	mustAdd(t, store, normalized)
+	mustAdd(t, store, exact)
+
+	v, _ := Lookup("where")
+	raw, err := v.Handle(ctx, store, mustJSON(t, WhereRequest{Question: "where is AutoSummarize agents configuration"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res WhereResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) < 2 || res.Hits[0].Name != "AutoSummarize" {
+		t.Fatalf("hits = %+v, want exact AutoSummarize ranked first", res.Hits)
+	}
+}
+
+func TestWhereOneHopCallerAndRouteProperties(t *testing.T) {
+	ctx := context.Background()
+	store := whereStore(t)
+	guard := &graph.Node{
+		ID: "ignored", Type: graph.NodeFunction, Name: "Ignored",
+		FilePath: "internal/worker/attribute.go", Line: 73,
+		DocComment: "Ignored reports whether a path is one CodeEagle writes itself so it must never trigger a runaway sync loop.",
+	}
+	caller := &graph.Node{
+		ID: "onevent", Type: graph.NodeMethod, Name: "onEvent",
+		FilePath: "internal/worker/supervisor.go", Line: 335,
+	}
+	mustAdd(t, store, guard)
+	mustAdd(t, store, caller)
+	if err := store.AddEdge(ctx, &graph.Edge{ID: "e1", Type: graph.EdgeCalls, SourceID: "onevent", TargetID: "ignored"}); err != nil {
+		t.Fatal(err)
+	}
+
+	v, _ := Lookup("where")
+	raw, err := v.Handle(ctx, store, mustJSON(t, WhereRequest{Question: "How does the worker avoid a runaway sync loop on filesystem events?"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res WhereResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]bool{}
+	for _, h := range res.Hits {
+		files[h.FilePath] = true
+	}
+	if !files["internal/worker/attribute.go"] || !files["internal/worker/supervisor.go"] {
+		t.Fatalf("hits = %+v, want both attribute.go and supervisor.go", res.Hits)
+	}
+}
+
+func TestWhereVectorTailSkipsTestsUnlessAsked(t *testing.T) {
+	var keyword []search.Hit
+	for i := 0; i < 8; i++ {
+		keyword = append(keyword, search.Hit{Node: &graph.Node{
+			ID: fmt.Sprintf("fn%d", i), Type: graph.NodeFunction, Name: fmt.Sprintf("Fn%d", i),
+			FilePath: fmt.Sprintf("internal/pkg/f%d.go", i), Line: 1,
+		}})
+	}
+	testVec := &graph.Node{
+		ID: "e2e", Type: graph.NodeTestFile, Name: "views_test.go",
+		FilePath: "internal/e2e/views_test.go", Line: 1,
+	}
+	testFnVec := &graph.Node{
+		ID: "e2efn", Type: graph.NodeTestFunction, Name: "TestViews",
+		FilePath: "internal/e2e/smoke_test.go", Line: 10,
+	}
+	codeVec := &graph.Node{
+		ID: "real", Type: graph.NodeFunction, Name: "RealCode",
+		FilePath: "internal/pkg/real.go", Line: 1,
+	}
+	vecs := []search.Hit{{Node: testVec}, {Node: testFnVec}, {Node: codeVec}}
+
+	// Non-test query must skip vector test files in the tail.
+	got := fuseWhereRanks(keyword, vecs, "where is the parser registry populated", 10)
+	files := firstFiles(got, 10)
+	if containsFile(files, "internal/e2e/views_test.go") || containsFile(files, "internal/e2e/smoke_test.go") {
+		t.Fatalf("non-test query pulled test files from vectors: %v", files)
+	}
+	if !containsFile(files, "internal/pkg/real.go") {
+		t.Fatalf("non-test query missed real code vector: %v", files)
+	}
+
+	// Test query allows test files from vectors in the tail.
+	gotTests := fuseWhereRanks(keyword, vecs, "which tests cover the parser registry", 10)
+	testFiles := firstFiles(gotTests, 10)
+	if !containsFile(testFiles, "internal/e2e/views_test.go") {
+		t.Fatalf("test query did not allow test file in vector tail: %v", testFiles)
+	}
+}
+
+func TestWhereMixedCodeAndTestCapsTestsInTopLimit(t *testing.T) {
+	// 8 test files ranked ahead of 6 code files in keyword+vector output.
+	var keyword []search.Hit
+	for i := 0; i < 8; i++ {
+		keyword = append(keyword, search.Hit{Node: &graph.Node{
+			ID: fmt.Sprintf("t%d", i), Type: graph.NodeTestFunction, Name: fmt.Sprintf("TestCase%d", i),
+			FilePath: fmt.Sprintf("pkg/vectorstore/case%d_test.go", i), Line: 10,
+		}})
+	}
+	for i := 0; i < 6; i++ {
+		keyword = append(keyword, search.Hit{Node: &graph.Node{
+			ID: fmt.Sprintf("c%d", i), Type: graph.NodeFunction, Name: fmt.Sprintf("Code%d", i),
+			FilePath: fmt.Sprintf("pkg/vectorstore/code%d.go", i), Line: 20,
+		}})
+	}
+	vecs := []search.Hit{{Node: &graph.Node{
+		ID: "vt0", Type: graph.NodeTestFunction, Name: "TestExtra",
+		FilePath: "pkg/vectorstore/extra_test.go", Line: 5,
+	}}}
+
+	mixedQ := "Where does the vector store defend against crashes, how does it rebuild, and which test covers it?"
+	gotMixed := fuseWhereRanks(keyword, vecs, mixedQ, 10)
+	mixedFiles := firstFiles(gotMixed, 10)
+	mixedTests := 0
+	for _, f := range mixedFiles {
+		if strings.HasSuffix(f, "_test.go") {
+			mixedTests++
+		}
+	}
+	if mixedTests > 5 {
+		t.Fatalf("mixed code+test query kept %d/10 test files (want <= 5): %v", mixedTests, mixedFiles)
+	}
+	for i := 0; i < 5; i++ {
+		want := fmt.Sprintf("pkg/vectorstore/code%d.go", i)
+		if !containsFile(mixedFiles, want) {
+			t.Fatalf("mixed code+test query crowded out %s: %v", want, mixedFiles)
+		}
+	}
+
+	// Pure test query must NOT cap tests.
+	pureQ := "Which tests cover vector store rebuild and persistence?"
+	gotPure := fuseWhereRanks(keyword, vecs, pureQ, 10)
+	pureFiles := firstFiles(gotPure, 10)
+	pureTests := 0
+	for _, f := range pureFiles {
+		if strings.HasSuffix(f, "_test.go") {
+			pureTests++
+		}
+	}
+	if pureTests < 8 {
+		t.Fatalf("pure test query capped tests to %d/10: %v", pureTests, pureFiles)
+	}
+}
+
 func namesOf(hits []search.Hit) string {
 	var b strings.Builder
 	for i, h := range hits {

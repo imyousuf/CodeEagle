@@ -280,8 +280,12 @@ func fuseWhereRanks(keyword, vectors []search.Hit, query string, limit int) []se
 		return rrfFuse(base, vecs, whereVectorWeight)
 	}
 	files, groups := groupHits(base)
-	vecs = codeFirst(vecs)
-	files = extendFileTail(files, groups, vecs, limit)
+	allowTests := search.QueryAsksTests(query)
+	vecs = codeFirst(vecs, allowTests)
+	files = extendFileTail(files, groups, vecs, limit, allowTests)
+	if search.QueryAsksCodeWithTests(query) {
+		files = capMixedTestFiles(files, groups, limit)
+	}
 	files = capDocFiles(files, groups, limit)
 	return flattenGroups(files, groups)
 }
@@ -289,6 +293,7 @@ func fuseWhereRanks(keyword, vectors []search.Hit, query string, limit int) []se
 type hitGroup struct {
 	hits []search.Hit
 	doc  bool
+	test bool
 }
 
 func uniqueHits(hits []search.Hit) []search.Hit {
@@ -332,6 +337,9 @@ func groupHits(hits []search.Hit) ([]string, map[string]*hitGroup) {
 		if isDocNode(h.Node) {
 			g.doc = true
 		}
+		if isTest(h.Node) {
+			g.test = true
+		}
 	}
 	return files, groups
 }
@@ -349,11 +357,12 @@ func flattenGroups(files []string, groups map[string]*hitGroup) []search.Hit {
 }
 
 // codeFirst is the code-type prior: code symbols keep their vector order and
-// come before documentation and other nodes.
-func codeFirst(hits []search.Hit) []search.Hit {
+// come before documentation and other nodes. Test files/functions are only
+// promoted as code when allowTests is true.
+func codeFirst(hits []search.Hit, allowTests bool) []search.Hit {
 	var code, rest []search.Hit
 	for _, h := range hits {
-		if h.Node != nil && search.CodeNodeTypes[h.Node.Type] {
+		if isCodeForWhere(h.Node, allowTests) {
 			code = append(code, h)
 		} else {
 			rest = append(rest, h)
@@ -362,11 +371,37 @@ func codeFirst(hits []search.Hit) []search.Hit {
 	return append(code, rest...)
 }
 
+// isCodeForWhere treats code declarations, constants, variables, models,
+// services, and non-doc code files as code for vector fusion. Test nodes are
+// admitted only when the query asks for tests.
+func isCodeForWhere(n *graph.Node, allowTests bool) bool {
+	if n == nil || isDocNode(n) {
+		return false
+	}
+	if !allowTests && isTest(n) {
+		return false
+	}
+	if search.CodeNodeTypes[n.Type] {
+		return true
+	}
+	switch n.Type {
+	case graph.NodeConstant, graph.NodeVariable, graph.NodeDBModel, graph.NodeService, graph.NodeFile:
+		return true
+	case graph.NodeTestFile:
+		return allowTests
+	case graph.NodeDependency:
+		return n.Properties != nil && n.Properties["kind"] == "api_call"
+	default:
+		return false
+	}
+}
+
 // extendFileTail refills the last whereTailSlots of the top `limit` files
-// with code symbols from the vector list, code prior already applied.
+// (or all remaining slots up to `limit` when keyword search is sparse) with
+// code symbols from the vector list, code prior already applied.
 // Keyword files above that tail stay put. Vector-only code files are used
 // only after code files the keyword list already had below the tail.
-func extendFileTail(files []string, groups map[string]*hitGroup, vecs []search.Hit, limit int) []string {
+func extendFileTail(files []string, groups map[string]*hitGroup, vecs []search.Hit, limit int, allowTests bool) []string {
 	tail := whereTailSlots
 	if limit <= tail {
 		return files
@@ -374,6 +409,10 @@ func extendFileTail(files []string, groups map[string]*hitGroup, vecs []search.H
 	protect := limit - tail
 	if protect > len(files) {
 		protect = len(files)
+	}
+	slots := tail
+	if avail := limit - protect; avail > slots {
+		slots = avail
 	}
 	protected := map[string]bool{}
 	for i := 0; i < protect; i++ {
@@ -386,7 +425,7 @@ func extendFileTail(files []string, groups map[string]*hitGroup, vecs []search.H
 	var picked []string
 	seen := map[string]bool{}
 	take := func(h search.Hit, fromKeyword bool) {
-		if len(picked) >= tail || h.Node == nil || !search.CodeNodeTypes[h.Node.Type] {
+		if len(picked) >= slots || !isCodeForWhere(h.Node, allowTests) {
 			return
 		}
 		k := fileKey(h.Node)
@@ -397,7 +436,7 @@ func extendFileTail(files []string, groups map[string]*hitGroup, vecs []search.H
 			return
 		}
 		if !inKeyword[k] {
-			groups[k] = &hitGroup{hits: []search.Hit{h}}
+			groups[k] = &hitGroup{hits: []search.Hit{h}, doc: isDocNode(h.Node), test: isTest(h.Node)}
 		}
 		seen[k] = true
 		picked = append(picked, k)
@@ -419,6 +458,45 @@ func extendFileTail(files []string, groups map[string]*hitGroup, vecs []search.H
 		}
 	}
 	return out
+}
+
+// capMixedTestFiles keeps at most half of the first `limit` files as test files
+// when a query asks about both production code and tests, so test files from
+// keyword or vector expansion cannot crowd out the code answer.
+func capMixedTestFiles(files []string, groups map[string]*hitGroup, limit int) []string {
+	if limit < 2 {
+		return files
+	}
+	maxTests := limit / 2
+	var window, deferred []string
+	tests := 0
+	for _, f := range files {
+		g := groups[f]
+		if g == nil {
+			continue
+		}
+		if len(window) < limit && g.test && tests >= maxTests {
+			deferred = append(deferred, f)
+			continue
+		}
+		if len(window) < limit {
+			if g.test {
+				tests++
+			}
+			window = append(window, f)
+			continue
+		}
+		deferred = append(deferred, f)
+	}
+	if len(window) < limit && len(deferred) > 0 {
+		need := limit - len(window)
+		if need > len(deferred) {
+			need = len(deferred)
+		}
+		window = append(window, deferred[:need]...)
+		deferred = deferred[need:]
+	}
+	return append(window, deferred...)
 }
 
 // capDocFiles keeps at most two documentation files inside the first `limit`
@@ -539,7 +617,7 @@ func queryNamesDoc(query string) bool {
 	for _, w := range strings.Fields(strings.ToLower(query)) {
 		w = strings.Trim(w, "`.,:;?!\"'()[]{}")
 		switch w {
-		case "doc", "docs", "readme", "documentation", "markdown", "guide", "adr", "document", "documents":
+		case "doc", "docs", "readme", "documentation", "markdown", "guide", "adr":
 			return true
 		}
 	}
