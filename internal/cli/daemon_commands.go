@@ -92,7 +92,7 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 			return err
 		}
 		lazy := false
-		if lock != nil && path[0] != "sync" && (layerSyncEnabled(repoPaths(cfg)) || mixedLayerRoots(repoPaths(cfg))) {
+		if lock != nil && path[0] != "sync" && path[0] != "index" && (layerSyncEnabled(repoPaths(cfg)) || mixedLayerRoots(repoPaths(cfg))) {
 			s, _, openErr := openRawReadStore(cfg)
 			if openErr != nil {
 				lock.Close()
@@ -153,6 +153,9 @@ func routeCommand(cmd *cobra.Command, path ...string) *cobra.Command {
 			view = roots[0]
 		}
 		selection := selectedLayerBranch(c.Context())
+		if path[0] == "index" {
+			selection = defaultIndexBranch(cfg)
+		}
 		reply, callErr := client.Call(c.Context(), daemon.Request{Operation: "command", ViewRoot: view, Payload: payload, Fresh: fresh, Branch: selection})
 		if selection != "" && reply.Branch != selection && callErr == nil {
 			return fmt.Errorf("daemon does not support the requested branch view")
@@ -198,6 +201,11 @@ func serveCommand(ctx context.Context, cfg *config.Config, r daemon.Request) (js
 		cmd = newSyncCmd()
 	case "agent":
 		cmd = newAgentCmd()
+	case "index":
+		if len(request.Path) != 2 || request.Path[1] != "export" {
+			return nil, fmt.Errorf("only index export is supported by the daemon")
+		}
+		cmd = newIndexCmd()
 	default:
 		return nil, fmt.Errorf("unsupported command")
 	}

@@ -94,6 +94,7 @@ func init() {
 	rootCmd.AddCommand(newLLMTestCmd())
 	rootCmd.AddCommand(newCompletionCmd())
 	rootCmd.AddCommand(newSyncCmd())
+	rootCmd.AddCommand(newIndexCmd())
 	rootCmd.AddCommand(newSummarizeCmd())
 	rootCmd.AddCommand(newLinkCmd())
 	rootCmd.AddCommand(newHookCmd())

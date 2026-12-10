@@ -346,7 +346,9 @@ func (b *BadgerPersistence) SaveMeta(namespace string, meta *VectorIndexMeta) er
 func (b *BadgerPersistence) OpenIndex() (io.ReadCloser, error) { return os.Open(b.idxPath) }
 
 // CreateIndex truncates vec.idx for writing.
-func (b *BadgerPersistence) CreateIndex() (io.WriteCloser, error) { return os.Create(b.idxPath) }
+func (b *BadgerPersistence) CreateIndex() (io.WriteCloser, error) {
+	return newAtomicIndex(b.idxPath)
+}
 
 // Close closes the database.
 func (b *BadgerPersistence) Close() error { return b.db.Close() }

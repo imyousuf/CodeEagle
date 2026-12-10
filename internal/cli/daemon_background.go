@@ -15,14 +15,21 @@ import (
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"github.com/imyousuf/CodeEagle/pkg/llm"
 	"path/filepath"
+	"sync"
 	"time"
 )
+
+// All daemon vector mutations run on this lane. Export pauses the lane while
+// copying vec.db and HNSW; graph publication and graph readers keep running.
+var backgroundVectorLane sync.RWMutex
 
 func (o *daemonOwner) runBackground(ctx context.Context, job daemon.JobState) (daemon.BackgroundResult, error) {
 	return daemon.RunBackgroundCorpora(ctx, job, o.runBackgroundCorpus)
 }
 
 func (o *daemonOwner) runBackgroundCorpus(ctx context.Context, job daemon.JobState) (daemon.BackgroundResult, error) {
+	backgroundVectorLane.RLock()
+	defer backgroundVectorLane.RUnlock()
 	var result daemon.BackgroundResult
 	var work backgroundWork
 	if err := json.Unmarshal(job.Background, &work); err != nil {

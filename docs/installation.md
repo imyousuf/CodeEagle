@@ -30,6 +30,7 @@ terminal or from Claude Code.
 9. [Add a decision model](#9-add-a-decision-model-optional-but-worth-it)
 10. [Keep everything indexed automatically](#10-keep-everything-indexed-automatically)
 11. [Troubleshooting](#troubleshooting)
+12. [Share a CI-built index](#share-a-ci-built-index)
 
 Steps 1–3 get you a working setup. Steps 5–7 are only needed if you want
 meeting transcripts. Step 8 is needed for semantic search. Step 9 is optional
@@ -37,6 +38,98 @@ and makes the meeting features noticeably better. Step 10 stops you having to
 remember to run `codeeagle sync` at all.
 
 ---
+
+## Share a CI-built index
+
+CI can build the default branch once and share it with developers. Initialize
+CodeEagle in each checkout first with the same include/exclude settings as CI:
+
+```bash
+codeeagle init
+codeeagle index pull --from gs://my-code-indexes/project
+```
+
+Stores support `gs://bucket/prefix`, `s3://bucket/prefix`,
+`file:///absolute/directory`, or a local directory path. Export/pull currently
+require exactly one configured Git repository. Full clones share a root-commit
+ID independent of checkout location. Shallow clones use an origin fallback;
+use full history in CI and development when sharing snapshots.
+
+Publish after syncing the default branch:
+
+```bash
+codeeagle sync
+codeeagle index export --to gs://my-code-indexes/project --keep 5
+```
+
+Export streams a zstd tar containing the default branch's graph, inventory and
+manifests, rooted parse artifacts, and vectors/HNSW. Branch/worktree layers,
+meetings, queues, daemon state and credentials are excluded. Its JSON manifest
+records commit, repository ID/source, CodeEagle/parser versions, embedding
+provider/model/dimensions, sizes and SHA-256. `latest.json` is updated only after
+the archive and manifest succeed. `--keep N` retains the newest N snapshots.
+Use one publisher per store prefix to serialize retention and pointer updates.
+
+Export works while the worker owns the database, using its graph read
+transaction and pausing its background vector lane during copying. Graph reads
+continue. An oversized main publication in progress may require retrying after
+sync finishes. Direct export takes a database lease. HNSW saves use atomic file
+replacement, so readers never see a truncated index.
+
+Pull chooses the newest snapshot whose commit is an ancestor of local HEAD,
+or the newest snapshot if none qualifies. `--commit C` selects an exact commit
+(a unique abbreviation is accepted). It verifies compressed size and SHA-256
+before decoding, restores temporary databases, writes configuration with local
+paths, installs and syncs incrementally from the recorded commit. Only changed
+files or files with incompatible parser identities require parsing. Different
+embedding provider/model/dimensions refuse downloaded vectors with a warning
+while retaining the graph. Sync/reconcile uses the local model and fills small
+vector gaps left by background work at snapshot time.
+
+Pull refuses an existing index without `--force`. Stop this project's worker
+before pulling; force does not override a running owner's lock. If post-install
+sync fails, the verified graph stays installed: fix the error and run
+`codeeagle sync`. Installation failures retain recovery files and report their
+location.
+
+GCS uses **Application Default Credentials**: `gcloud auth application-default
+login` locally, or workload identity in CI. S3 uses the AWS credential chain,
+including `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional
+`AWS_SESSION_TOKEN`, profiles and instance roles. For S3-compatible stores set
+`AWS_ENDPOINT_URL_S3` (or `AWS_ENDPOINT_URL`) and `AWS_REGION`. Credentials stay
+local and are never exported.
+
+GitHub Actions example (install the CodeEagle release binary and configure the
+runner's ADC or AWS role before these commands):
+
+```yaml
+name: Code index
+on:
+  push:
+    branches: [main]
+concurrency:
+  group: code-index-main
+  cancel-in-progress: false
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Install CodeEagle and configure workload identity/ADC here.
+      - run: codeeagle init
+      - name: Restore previous snapshot (first build may have none)
+        continue-on-error: true
+        run: codeeagle index pull --from gs://my-code-indexes/project
+      - name: Incremental sync (also builds the first index)
+        run: codeeagle sync
+      - name: Publish main
+        run: codeeagle index export --to gs://my-code-indexes/project --keep 5
+```
 
 ## 1. Install the program
 

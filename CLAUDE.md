@@ -108,6 +108,8 @@ codeeagle init [--interactive|-i]       # Initialize project config
 codeeagle config                        # View current configuration
 codeeagle config edit                    # Edit configuration interactively
 codeeagle sync [--full]                 # Sync knowledge graph (incremental or full)
+codeeagle index export --to URL [--keep N] # Publish main-only snapshots to gs/s3/file
+codeeagle index pull --from URL [--commit C] [--force] # Verify, install, incrementally sync
 codeeagle summarize [--package P] [--force] # On-demand service summaries, default branch only
 codeeagle link [--llm]                  # Deterministic links; --llm opts into default-branch model work
 codeeagle queue run                    # Process queued document/image models on the default branch
