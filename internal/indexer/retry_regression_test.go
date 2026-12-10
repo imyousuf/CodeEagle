@@ -329,3 +329,56 @@ func TestRepositoryCancellationDoesNotAdvanceCommit(t *testing.T) {
 		t.Fatal("canceled repository sync advanced commit")
 	}
 }
+
+// On the layer path (the one the CLI and the worker use), a file that keeps
+// failing must be retried by itself: before, any recorded retry rebuilt and
+// republished the whole main inventory on every sync, so one bad template in
+// a large repository made every sync a full one.
+func TestLayerSyncRetriesOnlyTheFailingFile(t *testing.T) {
+	root, s, p := retryFixture(t)
+	ctx := context.Background()
+	p.fail = true
+	reg := parser.NewRegistry()
+	reg.Register(p)
+	newIdx := func() *Indexer {
+		return NewIndexer(IndexerConfig{GraphStore: s, LayerStore: s, ParserRegistry: reg, RepoRoots: []string{root}, LayerConfigHash: "cfg",
+			WatcherConfig: &watcher.WatcherConfig{Paths: []string{root}, ExcludePatterns: []string{".git", "**/.git/**"}}, Logger: func(string, ...any) {}})
+	}
+	configDir := t.TempDir()
+	sync := func() *Indexer {
+		t.Helper()
+		idx := newIdx()
+		if err := SyncFiles(ctx, idx, []string{root}, configDir, false, "main"); err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+	if first := sync().Stats().FilesIndexed; first < 3 {
+		t.Fatalf("first sync indexed only %d files", first)
+	}
+	// A file that keeps failing is retried by itself; nothing else is
+	// inventoried or published again.
+	for i := 0; i < 2; i++ {
+		p.attempts = nil
+		idx := sync()
+		if got := idx.Stats().FilesIndexed; got != 0 {
+			t.Fatalf("sync %d with a persistent failure republished %d files", i+2, got)
+		}
+		if !reflect.DeepEqual(p.attempts, []string{"bad.go"}) {
+			t.Fatalf("sync %d parsed %v, want only bad.go", i+2, p.attempts)
+		}
+		if len(idx.Stats().Errors) != 1 {
+			t.Fatalf("sync %d errors %v, want the retried failure", i+2, idx.Stats().Errors)
+		}
+	}
+	// Once it parses, the retry publishes that file and clears.
+	p.fail = false
+	p.attempts = nil
+	if got := sync().Stats().FilesIndexed; got != 1 {
+		t.Fatalf("recovery sync indexed %d files, want 1", got)
+	}
+	p.attempts = nil
+	if got := sync().Stats().FilesIndexed; got != 0 || len(p.attempts) != 0 {
+		t.Fatalf("clean sync indexed %d files, parsed %v", got, p.attempts)
+	}
+}

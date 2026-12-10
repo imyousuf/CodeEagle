@@ -199,7 +199,12 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 			return preserve(prior)(path, e)
 		}
 		var changes layers.Manifest
-		if mainState.HeadCommit == "" || full || prefixChanged || mainState.ConfigHash != manifestConfigHash || mainState.RetryPaths != "" {
+		// Files that failed to parse before are retried by themselves: a file
+		// that keeps failing (a Helm template, say) must not turn every
+		// later sync into a full inventory and publication of main.
+		var retry []string
+		retryOK := mainState.RetryPaths == "" || json.Unmarshal([]byte(mainState.RetryPaths), &retry) == nil
+		if mainState.HeadCommit == "" || full || prefixChanged || mainState.ConfigHash != manifestConfigHash || !retryOK {
 			old, loadErr := manifests.MainFiles(ctx, id.RepositoryID, nil)
 			if loadErr != nil {
 				return loadErr
@@ -214,6 +219,16 @@ func (idx *Indexer) syncLayerRepository(ctx context.Context, root string, state 
 			}
 		} else {
 			changes, err = b.Committed(ctx, root, def, mainState.HeadCommit, defaultRef)
+			if err == nil && len(retry) > 0 {
+				var again layers.Manifest
+				if again, err = b.Paths(ctx, root, def, defaultRef, retry); err == nil {
+					for path, f := range again.Files {
+						if _, changed := changes.Files[path]; !changed {
+							changes.Files[path] = f
+						}
+					}
+				}
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("build main layer from %s: %w", defaultRef, err)
