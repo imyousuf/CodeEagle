@@ -121,7 +121,7 @@ func (s *BranchStore) CleanupRetiredLayers(ctx context.Context, limit int) (int,
 					}
 				}
 				for _, key := range keys {
-					if err := txn.Delete(key); err != nil {
+					if err := (fileMutation{key: key, remove: true}).apply(txn); err != nil {
 						return err
 					}
 				}

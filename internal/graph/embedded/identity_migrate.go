@@ -278,7 +278,17 @@ func (s *BranchStore) runIdentityMigration(ctx context.Context, m identityMigrat
 					} else if !errors.Is(e, badger.ErrKeyNotFound) {
 						return e
 					}
+					if json.Valid(r.v) {
+						if e := indexNodeMutation(txn, r.k, nil, true); e != nil {
+							return e
+						}
+					}
 					if e := txn.Delete(r.k); e != nil {
+						return e
+					}
+				}
+				if json.Valid(r.nv) {
+					if e := indexNodeMutation(txn, r.nk, r.nv, false); e != nil {
 						return e
 					}
 				}

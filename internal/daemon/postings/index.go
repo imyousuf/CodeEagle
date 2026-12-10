@@ -1,6 +1,6 @@
 // Package postings accelerates keyword candidate selection. It retains only the
 // latest publication of each scope. Older snapshots and commit/delivery races
-// fall back to the scan; they never combine postings from another generation.
+// use persistent lookups; they never combine postings from another generation.
 package postings
 
 import (
@@ -118,7 +118,7 @@ func (i *Index) apply(c embedded.NodeChange) {
 	s := i.scopes[c.Scope]
 	if s == nil {
 		// Generation one is necessarily a new, empty scope. A previously
-		// materialised scope that was not loaded must use the scan.
+		// materialised scope that was not loaded must use persistent lookups.
 		s = newScope()
 		s.valid = c.Generation == 1
 		i.scopes[c.Scope] = s
@@ -170,64 +170,37 @@ func appendNodes(ctx context.Context, dst []*graph.Node, ids map[string]bool, st
 	return dst, nil
 }
 
-// Candidates returns nil unless every read scope matches the same snapshot's
-// generation. In particular a concurrent publication cannot change scores.
+// Candidates uses cached postings only when every read scope matches the
+// snapshot and its sorted vocabulary is ready. Other snapshots use persistent
+// lookups, without rebuilding or sorting a main-sized index in the request.
 func (i *Index) Candidates(ctx context.Context, store graph.Store, terms []string) (*search.Candidates, error) {
 	s, ok := store.(*embedded.BranchStore)
 	if !ok {
 		return nil, nil
 	}
 	// Physical postings do not encode path masks or parser-cache versions.
-	// Let KeywordCandidates scan the visible graph in the request snapshot.
+	// Use persistent and layer indexes in the request's masked snapshot.
 	layered, err := s.HasLayers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if layered {
-		return nil, nil
+		return s.KeywordCandidates(ctx, terms)
 	}
 	gens, err := s.ScopeGenerations(ctx)
 	if err != nil {
 		return nil, err
 	}
-	i.mu.Lock()
-	for name, gen := range gens {
-		p := i.scopes[name]
-		// Branch scopes that already existed at startup are loaded only on
-		// first use. Never replace a newer cached publication with an older
-		// snapshot. A gap can likewise be repaired from a current snapshot.
-		if p == nil || (!p.valid && p.generation <= gen) {
-			nodes, err := s.View(name, []string{name}).QueryNodes(ctx, graph.NodeFilter{})
-			if err != nil {
-				i.mu.Unlock()
-				return nil, err
-			}
-			p = newScope()
-			p.generation = gen
-			for _, n := range nodes {
-				p.put(n)
-			}
-			p.sortWords()
-			i.scopes[name] = p
-		}
-		if !p.valid || p.generation != gen {
-			i.mu.Unlock()
-			return nil, nil
-		}
-		if p.vocabulary == nil {
-			p.sortWords()
-		}
-	}
-	i.mu.Unlock()
-	// Candidate selection is read-only and concurrent across queries. Recheck
-	// after changing locks: a notification may have arrived in between.
+	// Writes can invalidate the vocabulary without invalidating node postings.
+	// Re-sorting it here would make the first query after a write main-sized.
 	i.mu.RLock()
-	defer i.mu.RUnlock()
 	for name, gen := range gens {
-		if p := i.scopes[name]; p == nil || !p.valid || p.generation != gen {
-			return nil, nil
+		if p := i.scopes[name]; p == nil || !p.valid || p.generation != gen || p.vocabulary == nil {
+			i.mu.RUnlock()
+			return s.KeywordCandidates(ctx, terms)
 		}
 	}
+	defer i.mu.RUnlock()
 	c := &search.Candidates{Packages: make([][]*graph.Node, len(terms))}
 	seen := map[string]bool{}
 	pkgSeen := make([]map[string]bool, len(terms))

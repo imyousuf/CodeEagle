@@ -17,11 +17,18 @@ import (
 // generations without replacing a newer cached index. Eviction affects only
 // performance; returned immutable indexes remain valid.
 type Cache struct {
-	mu      sync.Mutex
-	store   *model.Store
-	parsed  *parsecache.Cache
-	indexes map[string]*model.Index
-	limit   int
+	mu       sync.Mutex
+	store    *model.Store
+	parsed   *parsecache.Cache
+	indexes  map[string]*model.Index
+	building map[model.Metadata]*indexBuild
+	limit    int
+}
+
+type indexBuild struct {
+	done  chan struct{}
+	index *model.Index
+	err   error
 }
 
 func New(store *model.Store, parsed *parsecache.Cache, limit int) *Cache {
@@ -40,10 +47,34 @@ func (c *Cache) Get(ctx context.Context, scope string) (*model.Index, error) {
 	}
 	c.mu.Lock()
 	index := c.indexes[scope]
-	c.mu.Unlock()
 	if index != nil && index.Metadata() == meta {
+		c.mu.Unlock()
 		return index, nil
 	}
+	if pending := c.building[meta]; pending != nil {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-pending.done:
+			return pending.index, pending.err
+		}
+	}
+	if c.building == nil {
+		c.building = map[model.Metadata]*indexBuild{}
+	}
+	pending := &indexBuild{done: make(chan struct{})}
+	c.building[meta] = pending
+	c.mu.Unlock()
+	pending.index, pending.err = c.build(ctx, scope)
+	c.mu.Lock()
+	delete(c.building, meta)
+	close(pending.done)
+	c.mu.Unlock()
+	return pending.index, pending.err
+}
+
+func (c *Cache) build(ctx context.Context, scope string) (*model.Index, error) {
 	timingsOn := os.Getenv("CODEEAGLE_TIMINGS") == "1"
 	started := time.Now()
 	m, err := c.store.Load(ctx, scope)
@@ -52,7 +83,7 @@ func (c *Cache) Get(ctx context.Context, scope string) (*model.Index, error) {
 	}
 	loadDur := time.Since(started)
 	buildStart := time.Now()
-	index, err = model.BuildIndex(ctx, c.parsed, m)
+	index, err := model.BuildIndex(ctx, c.parsed, m)
 	if err != nil {
 		return nil, err
 	}

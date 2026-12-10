@@ -189,7 +189,7 @@ func (s *BranchStore) migrateBranch(_ context.Context, branch string, repoRoots 
 			return fmt.Errorf("marshal node %s: %w", ne.newID, err)
 		}
 		err = s.update(func(txn *badger.Txn) error {
-			if err := txn.Set(nodeKey(branch, ne.newID), data); err != nil {
+			if err := (fileMutation{key: nodeKey(branch, ne.newID), value: data}).apply(txn); err != nil {
 				return err
 			}
 			if err := txn.Set(indexTypeKey(branch, ne.node.Type, ne.newID), nil); err != nil {

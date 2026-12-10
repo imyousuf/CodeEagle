@@ -550,15 +550,7 @@ func (ic *impactContext) resolveTargets(ctx context.Context, target, in string) 
 	// 4. Fallback NameMatch query for non-BranchStore stores (e.g., memstore) or
 	// BranchStore tests populated directly via AddNode without ReplaceFile.
 	if len(nodes) == 0 {
-		short := target
-		if i := strings.LastIndexByte(target, '.'); i >= 0 && i+1 < len(target) {
-			short = target[i+1:]
-		}
-		matched, e := ic.store.QueryNodes(ctx, graph.NodeFilter{
-			NameMatch: func(name string) bool {
-				return name == target || name == short
-			},
-		})
+		matched, e := namedNodes(ctx, ic.store, target)
 		if e != nil {
 			return nil, false, e
 		}

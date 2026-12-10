@@ -78,4 +78,12 @@ func TestMainBackupExcludesLayersAndJobs(t *testing.T) {
 	if err != nil || node.Name != "Main" {
 		t.Fatalf("restored node %+v %v", node, err)
 	}
+	nodes, err := dst.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodeFunction})
+	if err != nil || len(nodes) != 1 || nodes[0].Name != "Main" {
+		t.Fatalf("restored type lookup %+v %v", nodes, err)
+	}
+	candidates, err := dst.KeywordCandidates(ctx, []string{"main"})
+	if err != nil || candidates.Scanned != 1 || len(candidates.Names) != 1 {
+		t.Fatalf("restored candidates %+v %v", candidates, err)
+	}
 }

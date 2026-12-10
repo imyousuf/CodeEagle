@@ -141,14 +141,13 @@ func handler(method string, op operation) Handler {
 		if e != nil {
 			return nil, e
 		}
-		nodes, e := s.QueryNodes(ctx, graph.NodeFilter{})
-		if e != nil {
-			return nil, e
-		}
-		sortNodes(nodes)
 		view, _ := ctx.Value(viewKey{}).(View)
 		result := Result{Method: method, Entries: []Entry{}, Roots: view.Roots}
 		for _, name := range r.Names {
+			nodes, e := requestNodes(ctx, s, method, r, name)
+			if e != nil {
+				return nil, e
+			}
 			entry, e := op(ctx, s, nodes, r, name)
 			if e != nil {
 				return nil, e

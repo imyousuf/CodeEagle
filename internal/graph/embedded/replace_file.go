@@ -18,6 +18,12 @@ type fileMutation struct {
 }
 
 func (m fileMutation) apply(txn *badger.Txn) error {
+	if err := indexSharedMutation(txn, m.key, m.value, m.remove); err != nil {
+		return err
+	}
+	if err := indexNodeMutation(txn, m.key, m.value, m.remove); err != nil {
+		return err
+	}
 	if m.remove {
 		return txn.Delete(m.key)
 	}
@@ -104,6 +110,18 @@ func (s *BranchStore) commitFileChunks(ctx context.Context, mutations []fileMuta
 		}
 		err := m.apply(txn)
 		if errors.Is(err, badger.ErrTxnTooBig) && pending > 0 {
+			// A node also updates derived indexes/counters. Discard any
+			// partial auxiliary writes from the mutation that did not fit.
+			txn.Discard()
+			txn = s.db.NewTransaction(true)
+			if err := s.bumpGeneration(txn); err != nil {
+				return err
+			}
+			for _, done := range committed {
+				if err := done.apply(txn); err != nil {
+					return err
+				}
+			}
 			if err := s.commitNotified(txn, committed); err != nil {
 				return fmt.Errorf("commit file chunk: %w", err)
 			}

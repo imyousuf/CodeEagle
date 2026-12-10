@@ -307,6 +307,14 @@ func (s *BranchStore) resumeMainWithByteLimit(ctx context.Context, cap, byteLimi
 				break
 			}
 			if err := m.apply(txn); errors.Is(err, badger.ErrTxnTooBig) && len(chunk) > 0 {
+				txn.Discard()
+				txn = s.db.NewTransaction(true)
+				for _, done := range chunk {
+					if err := done.apply(txn); err != nil {
+						txn.Discard()
+						return err
+					}
+				}
 				break
 			} else if err != nil {
 				txn.Discard()

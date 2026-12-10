@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/imyousuf/CodeEagle/internal/indexer/parsecache"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
+	kitsearch "github.com/imyousuf/CodeEagle/pkg/kit/search"
 )
 
 // Index owns its data. Accessors return copies; indexes may be shared by
@@ -25,9 +28,13 @@ type Index struct {
 	fileRefs      map[string][]parsecache.Binding
 	types         map[graph.NodeType][]string
 	tokens        map[string][]string
+	lookup        map[string]map[string][]string
 }
 
 func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Index, error) {
+	if observe, ok := ctx.Value(indexBuildObserverKey{}).(func(string)); ok {
+		observe(m.Scope)
+	}
 	i := &Index{
 		meta:       m.Metadata,
 		files:      map[string]File{},
@@ -103,7 +110,113 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 		sort.Strings(ids)
 		i.tokens[token] = slices.Compact(ids)
 	}
+	i.lookup = map[string]map[string][]string{}
+	for _, fileNodes := range i.fileNodes {
+		for _, n := range fileNodes {
+			id := n.ID
+			for kind, values := range LookupValues(n) {
+				if i.lookup[kind] == nil {
+					i.lookup[kind] = map[string][]string{}
+				}
+				for _, value := range values {
+					i.lookup[kind][value] = append(i.lookup[kind][value], id)
+				}
+			}
+		}
+	}
 	return i, nil
+}
+
+type indexBuildObserverKey struct{}
+
+// WithIndexBuildObserver counts cold builds separately from request lookups.
+func WithIndexBuildObserver(ctx context.Context, observe func(string)) context.Context {
+	return context.WithValue(ctx, indexBuildObserverKey{}, observe)
+}
+
+// LookupValues is shared by persisted and manifest indexes so both select the
+// same candidates. Directory ancestors support bounded prefix queries.
+func LookupValues(n *graph.Node) map[string][]string {
+	values := map[string][]string{"name": {n.Name}, "qualified": {n.QualifiedName}, "file": {n.FilePath}, "package": {n.Package}, "type": {string(n.Type)}}
+	values["word"] = kitsearch.Tokenize(n.Name)
+	if n.Type == graph.NodeAPIEndpoint {
+		values["endpoint-path"] = []string{n.Properties["path"]}
+	}
+	for _, prop := range []string{"unresolved_calls", "implements", "bases", "extends"} {
+		for _, part := range strings.Split(n.Properties[prop], ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				values["reference"] = append(values["reference"], part)
+			}
+		}
+	}
+	if n.Type == graph.NodeDependency {
+		values["reference"] = append(values["reference"], n.Name, n.Properties["path"])
+	}
+	if kind, ok := n.Properties["kind"]; ok {
+		values["kind"] = []string{kind}
+	}
+	if n.FilePath != "" {
+		dir := filepath.ToSlash(filepath.Dir(n.FilePath))
+		values["directory"] = []string{dir}
+		values["directory-name"] = []string{filepath.Base(dir)}
+		for {
+			values["under"] = append(values["under"], dir)
+			next := filepath.ToSlash(filepath.Dir(dir))
+			if next == dir {
+				break
+			}
+			dir = next
+		}
+	}
+	return values
+}
+
+// Lookup copies only indexed candidates, in stable ID order. match selects
+// vocabulary entries (not nodes), e.g. wildcard names or keyword prefixes.
+func (i *Index) Lookup(kind, value string, match func(string) bool) []*graph.Node {
+	seen := map[string]bool{}
+	if match == nil {
+		for _, id := range i.lookup[kind][value] {
+			seen[id] = true
+		}
+	} else {
+		for word, ids := range i.lookup[kind] {
+			if match(word) {
+				for _, id := range ids {
+					seen[id] = true
+				}
+			}
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]*graph.Node, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, i.Node(id))
+	}
+	return out
+}
+
+func LookupFilter(f graph.NodeFilter) (kind, value string, match func(string) bool) {
+	switch {
+	case f.FilePath != "":
+		return "file", f.FilePath, nil
+	case f.NamePattern != "":
+		if !strings.ContainsAny(f.NamePattern, "*?[\\") {
+			return "name", f.NamePattern, nil
+		}
+		return "name", f.NamePattern, func(s string) bool { ok, _ := filepath.Match(f.NamePattern, s); return ok }
+	case f.Package != "":
+		return "package", f.Package, nil
+	case f.Type != "":
+		return "type", string(f.Type), nil
+	case f.Properties["kind"] != "":
+		return "kind", f.Properties["kind"], func(s string) bool { return strings.Contains(s, f.Properties["kind"]) }
+	}
+	return "", "", nil
 }
 
 // SharedType identifies structural entities a parser may emit for several

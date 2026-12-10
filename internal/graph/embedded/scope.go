@@ -95,7 +95,7 @@ type RescopeResult struct {
 var keyScopePrefixes = []string{
 	prefixNode, prefixEdge, prefixIdxType, prefixIdxFile,
 	prefixIdxPkg, prefixIdxEdge, prefixIdxReverseEdge, prefixIdxRole,
-	prefixRef, prefixSym, prefixOwner,
+	prefixRef, prefixSym, prefixOwner, lookupPrefix,
 }
 
 // meetingScopeTypes are the node types a meeting corpus may consist of.
@@ -251,7 +251,7 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 					} else if err != badger.ErrKeyNotFound {
 						return err
 					}
-					if err := txn.Set(e.key, e.val); err != nil {
+					if err := (fileMutation{key: e.key, value: e.val}).apply(txn); err != nil {
 						return err
 					}
 				}
@@ -269,7 +269,7 @@ func (s *BranchStore) Rescope(from, to string, dryRun bool) (*RescopeResult, err
 			err := s.View(from, []string{from}).update(func(txn *badger.Txn) error {
 				for i := start; i < end; i++ {
 					rest := strings.TrimPrefix(string(pending[i].key), prefix+to+separator)
-					if err := txn.Delete([]byte(prefix + from + separator + rest)); err != nil {
+					if err := (fileMutation{key: []byte(prefix + from + separator + rest), remove: true}).apply(txn); err != nil {
 						return err
 					}
 				}

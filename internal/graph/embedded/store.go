@@ -11,6 +11,7 @@ import (
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/imyousuf/CodeEagle/internal/badgerutil"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -87,6 +88,10 @@ func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchS
 	if err != nil {
 		return nil, fmt.Errorf("open badger db: %w", err)
 	}
+	if err := backfillLookups(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
 }
 
@@ -97,6 +102,23 @@ func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchS
 func NewReadOnlyBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchStore, error) {
 	db, err := openBadgerReadOnly(dbPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := db.View(func(txn *badger.Txn) error { _, err := txn.Get([]byte(lookupSchemaKey)); return err }); errors.Is(err, badger.ErrKeyNotFound) {
+		db.Close()
+		writer, err := NewBranchStore(dbPath, writeBranch, readBranches)
+		if err != nil {
+			return nil, err
+		}
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+		db, err = openBadgerReadOnly(dbPath)
+		if err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		db.Close()
 		return nil, err
 	}
 	return &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
@@ -214,7 +236,7 @@ func (s *BranchStore) AddNode(_ context.Context, node *graph.Node) error {
 				return err
 			}
 		}
-		if err := txn.Set(nodeKey(b, node.ID), data); err != nil {
+		if err := (fileMutation{key: nodeKey(b, node.ID), value: data}).apply(txn); err != nil {
 			return err
 		}
 		if err := txn.Set(indexTypeKey(b, node.Type, node.ID), nil); err != nil {
@@ -265,7 +287,7 @@ func (s *BranchStore) UpdateNode(_ context.Context, node *graph.Node) error {
 			_ = txn.Delete(indexRoleKey(b, oldRole, old.ID))
 		}
 		// Write new data and indexes.
-		if err := txn.Set(nodeKey(b, node.ID), data); err != nil {
+		if err := (fileMutation{key: nodeKey(b, node.ID), value: data}).apply(txn); err != nil {
 			return err
 		}
 		if err := txn.Set(indexTypeKey(b, node.Type, node.ID), nil); err != nil {
@@ -346,7 +368,7 @@ func deleteNodeInTxn(txn *badger.Txn, branch, id string) error {
 		_ = txn.Delete(indexRoleKey(branch, role, id))
 	}
 	// Delete the node itself.
-	return txn.Delete(nodeKey(branch, id))
+	return (fileMutation{key: nodeKey(branch, id), remove: true}).apply(txn)
 }
 
 func (s *BranchStore) GetNode(ctx context.Context, id string) (*graph.Node, error) {
@@ -362,6 +384,7 @@ func (s *BranchStore) GetNode(ctx context.Context, id string) (*graph.Node, erro
 	var node *graph.Node
 	err = s.read(ctx, func(txn *badger.Txn) error {
 		for _, branch := range s.readBranches {
+			observeLookup(ctx, branch)
 			n, err := getNodeInTxn(txn, branch, id)
 			if err == nil {
 				tagNodeSource(n, branch)
@@ -390,6 +413,19 @@ func getNodeInTxn(txn *badger.Txn, branch, id string) (*graph.Node, error) {
 }
 
 func (s *BranchStore) QueryNodes(ctx context.Context, filter graph.NodeFilter) ([]*graph.Node, error) {
+	if kind, value, match := layers.LookupFilter(filter); kind != "" {
+		nodes, err := s.lookupNodes(ctx, kind, value, match, func(n *graph.Node) bool { return graph.Matches(n, filter) })
+		if err != nil {
+			return nil, err
+		}
+		var out []*graph.Node
+		for _, n := range nodes {
+			if graph.Matches(n, filter) {
+				out = append(out, n)
+			}
+		}
+		return out, nil
+	}
 	ctx, done := s.snapshotContext(ctx)
 	defer done()
 	v, err := s.layerView(ctx)
@@ -438,6 +474,7 @@ func (s *BranchStore) QueryNodes(ctx context.Context, filter graph.NodeFilter) (
 		err = s.read(ctx, func(txn *badger.Txn) error {
 			if useFullScan {
 				return scanBranchNodes(txn, branch, func(node *graph.Node) bool {
+					observeLookup(ctx, branch)
 					if _, ok := seen[node.ID]; ok {
 						return true // skip, earlier branch already has this ID
 					}
@@ -857,7 +894,7 @@ func (s *BranchStore) deleteKeysByPrefix(prefix []byte) error {
 		batch := keys[i:end]
 		err := s.update(func(txn *badger.Txn) error {
 			for _, key := range batch {
-				if err := txn.Delete(key); err != nil {
+				if err := (fileMutation{key: key, remove: true}).apply(txn); err != nil {
 					return err
 				}
 			}

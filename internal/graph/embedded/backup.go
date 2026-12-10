@@ -136,6 +136,11 @@ func MainBackupKey(key []byte, repo, scope string) bool {
 func (s *BranchStore) RestoreMainRecords(ctx context.Context, read func(func([]byte, []byte) error) error) error {
 	wb := s.db.NewWriteBatch()
 	defer wb.Cancel()
+	// Archives contain graph rows, not this process's derived lookup state.
+	// A fresh staging DB already has a schema marker from its initial open.
+	if err := wb.Delete([]byte(lookupSchemaKey)); err != nil {
+		return err
+	}
 	err := read(func(k, v []byte) error {
 		if e := ctx.Err(); e != nil {
 			return e
@@ -151,5 +156,8 @@ func (s *BranchStore) RestoreMainRecords(ctx context.Context, read func(func([]b
 	if err != nil {
 		return err
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	return backfillLookups(s.db)
 }

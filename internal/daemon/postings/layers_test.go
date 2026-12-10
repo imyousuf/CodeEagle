@@ -26,8 +26,8 @@ func TestLayeredCandidatesFallBackWithoutChangingMain(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if c != nil {
-			t.Fatal("layered view used physical postings")
+		if c == nil || len(c.Names) != 0 || c.Scanned != 0 {
+			t.Fatal("layered persistent candidates exposed hidden main")
 		}
 		c, err = search.KeywordCandidates(search.WithCandidates(ctx, index.Candidates), v, []string{"obsolete"})
 		if err != nil {

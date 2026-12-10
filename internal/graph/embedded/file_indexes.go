@@ -184,7 +184,19 @@ func (s *BranchStore) readEntries(ctx context.Context, family, direction, value 
 				continue
 			}
 			var out []FileIndexEntry
-			for _, n := range scope.index.Nodes() {
+			kind := "file"
+			if direction == "name" {
+				kind = "reference"
+				if family == prefixSym {
+					kind = "name"
+				}
+			}
+			nodes := scope.index.Lookup(kind, value, nil)
+			if direction == "name" && family == prefixSym {
+				nodes = append(nodes, scope.index.Lookup("qualified", value, nil)...)
+				nodes = append(nodes, scope.index.Lookup("endpoint-path", value, nil)...)
+			}
+			for _, n := range nodes {
 				refs, syms := nodeEntries(n)
 				entries := refs
 				if family == prefixSym {
@@ -197,7 +209,11 @@ func (s *BranchStore) readEntries(ctx context.Context, family, direction, value 
 				}
 			}
 			if family == prefixRef {
-				for _, entry := range referenceEntries(scope.index.ReferenceBindings()) {
+				bindings := scope.index.References(value)
+				if direction == "file" {
+					bindings = scope.index.FileReferences(value)
+				}
+				for _, entry := range referenceEntries(bindings) {
 					if (direction == "name" && entry.Name == value) || (direction == "file" && entry.FilePath == value) {
 						out = append(out, entry)
 					}

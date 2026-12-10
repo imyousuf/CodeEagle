@@ -190,6 +190,7 @@ func (v *maskedView) node(ctx context.Context, id string) (*graph.Node, error) {
 				n = scope.index.Node(id)
 			} else {
 				var err error
+				observeLookup(ctx, scope.name)
 				n, err = getNodeInTxn(txn, scope.name, id)
 				if err != nil {
 					continue
@@ -252,6 +253,9 @@ func (v *maskedView) nodes(ctx context.Context, filter graph.NodeFilter) ([]*gra
 		for rank, scope := range v.scopes {
 			var visibilityErr error
 			visit := func(n *graph.Node) bool {
+				if scope.index == nil {
+					observeLookup(ctx, scope.name)
+				}
 				if seen[n.ID] {
 					return true
 				}

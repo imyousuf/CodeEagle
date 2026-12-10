@@ -139,6 +139,9 @@ func (s *BranchStore) sharedMutations(ctx context.Context, txn *badger.Txn, file
 			return nil, err
 		}
 		for _, key := range sharedNodeKeys(s.writeBranch, &copy) {
+			if string(key) == string(nodeKey(s.writeBranch, id)) {
+				continue
+			}
 			out = append(out, fileMutation{key: key})
 		}
 		out = append(out, fileMutation{key: nodeKey(s.writeBranch, id), value: data})

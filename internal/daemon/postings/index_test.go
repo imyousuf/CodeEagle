@@ -69,6 +69,24 @@ func TestPostingsParityAcrossScopesAndWrites(t *testing.T) {
 	}
 	equalSearch(t, ctx, view, i, "auth llm http")
 }
+
+func TestRequestDoesNotRebuildVocabularyAfterWrite(t *testing.T) {
+	s, i := testIndex(t)
+	ctx := context.Background()
+	if err := s.AddNode(ctx, &graph.Node{ID: "n", Name: "ChangedName", Type: graph.NodeFunction}); err != nil {
+		t.Fatal(err)
+	}
+	if i.scopes["main"].vocabulary != nil {
+		t.Fatal("fixture needs an invalidated vocabulary")
+	}
+	c, err := i.Candidates(ctx, s, []string{"changed"})
+	if err != nil || c == nil || len(c.Names) != 1 {
+		t.Fatalf("candidates: %+v %v", c, err)
+	}
+	if i.scopes["main"].vocabulary != nil {
+		t.Fatal("request sorted the whole scope vocabulary")
+	}
+}
 func TestOlderSnapshotFallsBackAndReturnedNodesAreOwned(t *testing.T) {
 	s, i := testIndex(t)
 	ctx := context.Background()
@@ -80,7 +98,7 @@ func TestOlderSnapshotFallsBackAndReturnedNodesAreOwned(t *testing.T) {
 			return err
 		}
 		c, err := i.Candidates(old, s, []string{"before"})
-		if err != nil || c != nil {
+		if err != nil || c == nil || len(c.Names) != 1 || c.Names[0].Name != "Before" {
 			t.Fatalf("old snapshot used new postings: %+v %v", c, err)
 		}
 		equalSearch(t, old, s, i, "before")
@@ -128,7 +146,7 @@ func TestCommitBeforeDeliveryFallsBackToItsSnapshot(t *testing.T) {
 	// The database has published, but its notification has not been applied.
 	if err := s.Snapshot(ctx, func(ctx context.Context) error {
 		c, err := i.Candidates(ctx, s, []string{"published"})
-		if err != nil || c != nil {
+		if err != nil || c == nil || len(c.Names) != 1 || c.Names[0].Name != "Published" {
 			t.Errorf("used stale generation: %+v %v", c, err)
 		}
 		kw := search.KeywordSearch(search.WithCandidates(ctx, i.Candidates), s, "published", nil)
@@ -182,7 +200,7 @@ func TestStartupAndLazyExistingBranch(t *testing.T) {
 	equalSearch(t, ctx, view, i, "auth")
 }
 
-func TestResetDropsPayloadAndRebuildsFromSnapshot(t *testing.T) {
+func TestResetDropsPayloadAndUsesPersistentIndex(t *testing.T) {
 	s, i := testIndex(t)
 	ctx := context.Background()
 	if err := s.AddNode(ctx, &graph.Node{ID: "n", Name: "Before", Type: graph.NodeFunction, DocComment: "large payload"}); err != nil {
@@ -199,8 +217,8 @@ func TestResetDropsPayloadAndRebuildsFromSnapshot(t *testing.T) {
 		t.Fatal("reset retained nodes")
 	}
 	equalSearch(t, ctx, s, i, "before")
-	if !i.scopes[s.WriteBranch()].valid {
-		t.Fatal("scope not rebuilt")
+	if i.scopes[s.WriteBranch()].valid {
+		t.Fatal("request rebuilt the invalid scope")
 	}
 	if err := s.DeleteByBranch(s.WriteBranch()); err != nil {
 		t.Fatal(err)

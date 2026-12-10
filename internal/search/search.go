@@ -61,7 +61,7 @@ func KeywordSearch(ctx context.Context, store graph.Store, query string) *Keywor
 				return err
 			}
 			if active {
-				ctx = kitsearch.WithCandidates(ctx, kitsearch.ScanCandidates)
+				ctx = kitsearch.WithCandidates(ctx, indexedCandidates)
 			}
 			result = dedupeKeywords(ctx, store, kitsearch.KeywordSearch(ctx, store, query, vectorstore.IsEmbeddable))
 			return nil
@@ -108,7 +108,7 @@ func Hybrid(ctx context.Context, store graph.Store, vs VectorSearcher, query str
 				return err
 			}
 			if active {
-				ctx = kitsearch.WithCandidates(ctx, kitsearch.ScanCandidates)
+				ctx = kitsearch.WithCandidates(ctx, indexedCandidates)
 				if vs != nil {
 					vs = maskedVectors{VectorSearcher: vs, store: s}
 				}

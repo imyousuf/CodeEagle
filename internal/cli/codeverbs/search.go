@@ -461,15 +461,25 @@ func loadSymbolsForHits(ctx context.Context, s graph.Store, roots []string, hits
 		return result, nil
 	}
 
-	// Many matched files: a single scan avoids N index probes.
-	allNodes, err := s.QueryNodes(ctx, graph.NodeFilter{})
-	if err != nil {
-		return nil, err
-	}
+	// Probe only matched files, even for large result sets.
 	pathToDisplay := map[string]string{}
 	for display, fk := range seenFiles {
 		for _, p := range candidateGraphPaths(fk.root, fk.relPath, display, mainBaseByRoot[fk.root]) {
 			pathToDisplay[p] = display
+		}
+	}
+	var allNodes []*graph.Node
+	seenNodes := map[string]bool{}
+	for path := range pathToDisplay {
+		nodes, err := s.QueryNodes(ctx, graph.NodeFilter{FilePath: path})
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range nodes {
+			if !seenNodes[n.ID] {
+				seenNodes[n.ID] = true
+				allNodes = append(allNodes, n)
+			}
 		}
 	}
 	for _, n := range allNodes {
