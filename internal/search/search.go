@@ -134,6 +134,11 @@ type maskedVectors struct {
 	store *embedded.BranchStore
 }
 
+func (v maskedVectors) KeywordOnly() bool {
+	keyword, ok := v.VectorSearcher.(interface{ KeywordOnly() bool })
+	return ok && keyword.KeywordOnly()
+}
+
 func (v maskedVectors) Search(ctx context.Context, q string, k int) ([]Hit, error) {
 	return vectorstore.SearchView(ctx, v.VectorSearcher, v.store, q, k)
 }

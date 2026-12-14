@@ -94,7 +94,8 @@ func (s *BranchStore) sharedEdgeMutations(ctx context.Context, txn *badger.Txn, 
 		if err != nil {
 			return nil, err
 		}
-		for _, key := range sharedEdgeKeys(s.writeBranch, copy) {
+		// The edge row is written below with its value; only index rows are empty.
+		for _, key := range sharedEdgeKeys(s.writeBranch, copy)[1:] {
 			out = append(out, fileMutation{key: key})
 		}
 		out = append(out, fileMutation{key: edgeKey(s.writeBranch, id), value: data})

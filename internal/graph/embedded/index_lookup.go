@@ -53,6 +53,18 @@ func indexNodeMutation(txn *badger.Txn, key, value []byte, remove bool) error {
 		return nil
 	}
 	scope := strings.TrimSuffix(strings.TrimPrefix(string(key), prefixNode), ":"+id)
+	if (old.ID != "") != !remove {
+		if err := changeEndpointPresence(txn, scope, id, !remove); err != nil {
+			return err
+		}
+	}
+	var searchNext *graph.Node
+	if !remove {
+		searchNext = &next
+	}
+	if err := updateSearchNode(txn, scope, &old, searchNext); err != nil {
+		return err
+	}
 	if old.ID != "" {
 		for _, k := range lookupNodeKeys(scope, &old) {
 			if err := txn.Delete(k); err != nil {
@@ -67,6 +79,9 @@ func indexNodeMutation(txn *badger.Txn, key, value []byte, remove bool) error {
 			}
 		}
 	}
+	if err := updateCanonicalPackages(txn, scope, &old, searchNext); err != nil {
+		return err
+	}
 	if (old.ID != "") != !remove {
 		return updateLookupCount(txn, scope, id, !remove)
 	}
@@ -79,7 +94,7 @@ func lookupIDs(txn *badger.Txn, scope, kind, value string, match func(string) bo
 		prefix = fileIndexKey(lookupPrefix, scope, kind, value)
 	}
 	base := prefix
-	if match != nil && kind == "word" {
+	if match != nil && (kind == "word" || kind == "where-word") {
 		prefix = append(append([]byte(nil), prefix...), []byte(value)...)
 	} else if match != nil && kind == "name" {
 		if end := strings.IndexAny(value, "*?[\\"); end > 0 {
@@ -124,6 +139,40 @@ func lookupIDs(txn *badger.Txn, scope, kind, value string, match func(string) bo
 func (s *BranchStore) lookupNodes(ctx context.Context, kind, value string, match func(string) bool, filters ...func(*graph.Node) bool) ([]*graph.Node, error) {
 	ctx, done := s.snapshotContext(ctx)
 	defer done()
+	ready, e := s.indexReady(ctx, lookupSchemaKey)
+	if e != nil {
+		return nil, e
+	}
+	if !ready {
+		nodes, e := s.QueryNodes(ctx, graph.NodeFilter{})
+		if e != nil {
+			return nil, e
+		}
+		var out []*graph.Node
+		for _, n := range nodes {
+			matched := false
+			for _, v := range layers.LookupValues(n)[kind] {
+				if match == nil && v == value || match != nil && match(v) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			valid := true
+			for _, filter := range filters {
+				if !filter(n) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				out = append(out, n)
+			}
+		}
+		return out, nil
+	}
 	v, err := s.layerView(ctx)
 	if err != nil {
 		return nil, err
@@ -286,6 +335,9 @@ func (s *BranchStore) visibleLookup(ctx context.Context, kind, value string) ([]
 // backfillLookups runs once on writable open. Partial backfills are idempotent;
 // the version marker is installed only after every bounded write has flushed.
 func backfillLookups(db *badger.DB) error {
+	if err := backfillDegrees(db); err != nil {
+		return err
+	}
 	marker := []byte(lookupSchemaKey)
 	err := db.View(func(txn *badger.Txn) error { _, err := txn.Get(marker); return err })
 	if err == nil {

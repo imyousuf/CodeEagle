@@ -38,9 +38,6 @@ func namedNodes(ctx context.Context, s graph.Store, name string) ([]*graph.Node,
 }
 
 func requestNodes(ctx context.Context, s graph.Store, method string, r Request, name string) ([]*graph.Node, error) {
-	if method == "tests" {
-		return s.QueryNodes(ctx, graph.NodeFilter{})
-	} // V2 owns the tests call-site conversion.
 	seen := map[string]bool{}
 	var out []*graph.Node
 	add := func(ns []*graph.Node) {
@@ -103,6 +100,12 @@ func requestNodes(ctx context.Context, s graph.Store, method string, r Request, 
 		return nil
 	}
 	switch method {
+	case "tests":
+		// testsView accepts either a definition or every node in an exact file.
+		// Test discovery itself fetches its edge endpoints and candidate files.
+		if err := query(graph.NodeFilter{FilePath: name}); err != nil {
+			return nil, err
+		}
 	case "outline":
 		if err := query(graph.NodeFilter{FilePath: filepath.ToSlash(filepath.Clean(name))}); err != nil {
 			return nil, err

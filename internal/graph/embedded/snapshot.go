@@ -12,10 +12,17 @@ import (
 
 type snapshotKey struct{}
 type snapshotTxn struct {
-	db         *badger.DB
-	txn        *badger.Txn
-	nodes      map[*maskedView][]*graph.Node
-	pointNodes map[*maskedView]map[string]*graph.Node
+	db            *badger.DB
+	txn           *badger.Txn
+	nodes         map[*maskedView][]*graph.Node
+	pointNodes    map[*maskedView]map[string]*graph.Node
+	sharedReaders map[string]*badger.Iterator
+}
+
+func (held snapshotTxn) closeReaders() {
+	for _, it := range held.sharedReaders {
+		it.Close()
+	}
 }
 
 func (s *BranchStore) snapshotContext(ctx context.Context) (context.Context, func()) {
@@ -23,11 +30,16 @@ func (s *BranchStore) snapshotContext(ctx context.Context) (context.Context, fun
 		return ctx, func() {}
 	}
 	txn := s.db.NewTransaction(false)
-	return s.withSnapshot(ctx, txn), txn.Discard
+	ctx = s.withSnapshot(ctx, txn)
+	held := ctx.Value(snapshotKey{}).(snapshotTxn)
+	return ctx, func() {
+		held.closeReaders()
+		txn.Discard()
+	}
 }
 
 func (s *BranchStore) withSnapshot(ctx context.Context, txn *badger.Txn) context.Context {
-	return parsecache.WithReadTransaction(context.WithValue(ctx, snapshotKey{}, snapshotTxn{db: s.db, txn: txn, nodes: map[*maskedView][]*graph.Node{}, pointNodes: map[*maskedView]map[string]*graph.Node{}}), s.db, txn)
+	return parsecache.WithReadTransaction(context.WithValue(ctx, snapshotKey{}, snapshotTxn{db: s.db, txn: txn, nodes: map[*maskedView][]*graph.Node{}, pointNodes: map[*maskedView]map[string]*graph.Node{}, sharedReaders: map[string]*badger.Iterator{}}), s.db, txn)
 }
 
 // Snapshot shares one read transaction across all reads of this database in
@@ -36,7 +48,11 @@ func (s *BranchStore) Snapshot(ctx context.Context, fn func(context.Context) err
 	if held, ok := ctx.Value(snapshotKey{}).(snapshotTxn); ok && held.db == s.db {
 		return fn(ctx)
 	}
-	return s.db.View(func(txn *badger.Txn) error { return fn(s.withSnapshot(ctx, txn)) })
+	return s.db.View(func(txn *badger.Txn) error {
+		ctx := s.withSnapshot(ctx, txn)
+		defer ctx.Value(snapshotKey{}).(snapshotTxn).closeReaders()
+		return fn(ctx)
+	})
 }
 func (s *BranchStore) read(ctx context.Context, fn func(*badger.Txn) error) error {
 	if held, ok := ctx.Value(snapshotKey{}).(snapshotTxn); ok && held.db == s.db {
@@ -82,6 +98,9 @@ func (s *BranchStore) updateTracked(fn func(*badger.Txn) error, ms ...fileMutati
 	return s.updateChanges(fn, ms)
 }
 func (s *BranchStore) updateChanges(fn func(*badger.Txn) error, ms []fileMutation) error {
+	if err := s.waitSearchWrites(context.Background()); err != nil {
+		return err
+	}
 	unlock := s.lockNotifications()
 	defer unlock()
 	// Contended generation keys must not trap a caller in an unbounded

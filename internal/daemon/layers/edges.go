@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"maps"
+	"slices"
 	"sync"
 )
 
@@ -181,6 +182,24 @@ func (e *Edges) Replaces(path string) bool {
 		return false
 	}
 	return e.owners[path]
+}
+
+// ReplacedPaths reports the sources already resolved by this view. It never
+// triggers resolution; a cold aggregate build uses the fully resolved set,
+// including sources that now produce zero edges.
+func (e *Edges) ReplacedPaths() []string {
+	if e.lastReplaces != nil {
+		return slices.Sorted(maps.Keys(e.lastReplaces))
+	}
+	if e.lazy != nil {
+		e.lazy.mu.Lock()
+		defer e.lazy.mu.Unlock()
+		if e.lazy.full != nil {
+			return slices.Sorted(maps.Keys(e.lazy.full.owners))
+		}
+		return nil
+	}
+	return slices.Sorted(maps.Keys(e.owners))
 }
 
 func (e *Edges) cloneAndTransform(es []*graph.Edge, kind graph.EdgeType) []*graph.Edge {

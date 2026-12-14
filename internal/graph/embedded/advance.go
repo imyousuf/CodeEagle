@@ -105,6 +105,9 @@ func (s *BranchStore) Publishing(ctx context.Context) (*Publication, error) {
 // journal lanes preserve global file deletes-before-sets without retaining the
 // whole mutation plan. Main stays marked publishing until the final generation.
 func (s *BranchStore) PublishMain(ctx context.Context, b MainBatch) error {
+	if err := s.waitSearchWrites(ctx); err != nil {
+		return err
+	}
 	unlock := s.lockNotifications()
 	defer unlock()
 	if err := s.resumeMain(ctx, 0); err != nil {
@@ -253,6 +256,9 @@ func (s *BranchStore) savePublication(p Publication) error {
 	return s.db.Update(func(txn *badger.Txn) error { return txn.Set(publicationKey(s.writeBranch), data) })
 }
 func (s *BranchStore) ResumeMain(ctx context.Context) error {
+	if err := s.waitSearchWrites(ctx); err != nil {
+		return err
+	}
 	unlock := s.lockNotifications()
 	defer unlock()
 	return s.resumeMain(ctx, 0)

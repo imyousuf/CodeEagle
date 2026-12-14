@@ -78,6 +78,7 @@ type silentVectors struct{}
 
 func (silentVectors) Search(context.Context, string, int) ([]search.Hit, error) { return nil, nil }
 func (silentVectors) StaleInLastSearch() int                                    { return 0 }
+func (silentVectors) KeywordOnly() bool                                         { return true }
 
 func callWhere(ctx context.Context, r WhereRequest) (json.RawMessage, error) {
 	d, ok := ctx.Value(dispatchKey{}).(Dispatch)

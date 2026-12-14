@@ -214,6 +214,22 @@ func (m identityMigration) rewrite(key, value []byte) ([]byte, []byte, error) {
 }
 
 func (s *BranchStore) runIdentityMigration(ctx context.Context, m identityMigration) error {
+	if err := s.WaitSearchUpgrade(ctx); err != nil {
+		return err
+	}
+	// Identity migration rewrites raw rows. Rebuild derived degrees after its
+	// durable cursor completes, including after an interrupted migration.
+	if err := s.db.Update(func(txn *badger.Txn) error {
+		if err := txn.Delete([]byte(searchSchemaKey)); err != nil {
+			return err
+		}
+		if err := txn.Delete([]byte(searchProgressKey)); err != nil {
+			return err
+		}
+		return txn.Delete([]byte(degreeSchemaKey))
+	}); err != nil {
+		return err
+	}
 	// A durable cursor makes even large parse caches bounded in memory. Reads
 	// are unavailable until completion; normal opens never expose mixed IDs.
 	budget := 64
@@ -319,7 +335,10 @@ func (s *BranchStore) runIdentityMigration(ctx context.Context, m identityMigrat
 			return err
 		}
 		if done {
-			return nil
+			if err := backfillDegrees(s.db); err != nil {
+				return err
+			}
+			return backfillSearch(s.db)
 		}
 		m = next
 	}

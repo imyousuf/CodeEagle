@@ -87,6 +87,44 @@ func canonicalHits(results []Hit, owners map[string]*graph.Node) []Hit {
 	}
 	return kitsearch.DeduplicateResults(out)
 }
+
+type packageGroups interface {
+	PackageGroup(context.Context, string, string) ([]*graph.Node, error)
+	PackageGroupsReady(context.Context) (bool, error)
+}
+
+func indexedPackageGroups(ctx context.Context, store graph.Store) packageGroups {
+	if groups, ok := store.(packageGroups); ok {
+		if ready, err := groups.PackageGroupsReady(ctx); err == nil && ready {
+			return groups
+		}
+	}
+	// A read-only old index uses one legacy owner scan, never one per group.
+	return nil
+}
+
+type packageResolver struct {
+	ctx    context.Context
+	groups packageGroups
+	owners map[string]*graph.Node
+	err    error
+}
+
+func (r *packageResolver) owner(n *graph.Node) *graph.Node {
+	key := PackageKey(n)
+	if owner, ok := r.owners[key]; ok {
+		return owner
+	}
+	group, err := r.groups.PackageGroup(r.ctx, filepath.Dir(n.FilePath), n.Name)
+	if err != nil {
+		r.err = err
+		return nil
+	}
+	owner := packageOwners(group)[key]
+	r.owners[key] = owner
+	return owner
+}
+
 func dedupeKeywords(ctx context.Context, store graph.Store, k *Keywords) *Keywords {
 	if k == nil {
 		return nil
@@ -100,10 +138,18 @@ func dedupeKeywords(ctx context.Context, store graph.Store, k *Keywords) *Keywor
 	if len(packages) == 0 {
 		return k
 	}
-	if all, e := store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodePackage}); e == nil {
-		packages = all
-	}
 	owners := packageOwners(packages)
+	if groups := indexedPackageGroups(ctx, store); groups != nil {
+		r := packageResolver{ctx: ctx, groups: groups, owners: map[string]*graph.Node{}}
+		for _, n := range packages {
+			r.owner(n)
+		}
+		if r.err == nil {
+			owners = r.owners
+		}
+	} else if all, e := store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodePackage}); e == nil {
+		owners = packageOwners(all)
+	}
 	out := make(map[string]*KeywordResult, len(k.Hits))
 	for _, h := range k.Hits {
 		copy := *h
@@ -133,7 +179,32 @@ func (v canonicalVectors) Search(ctx context.Context, q string, k int) ([]Hit, e
 }
 func hybridPackages(ctx context.Context, store graph.Store, vs VectorSearcher, query string, opts HybridOptions) (*HybridResult, error) {
 	if len(opts.Types) > 0 && !opts.Types[graph.NodePackage] {
-		return kitsearch.Hybrid(ctx, store, vs, query, opts)
+		return hybridPrepass(ctx, store, vs, query, opts)
+	}
+	// The where verb ranks its keyword list before separately fusing vectors.
+	// Resolve only groups that keyword admission reaches. General vector search
+	// retains its legacy global replacement policy for external/stale payloads.
+	if source, ok := vs.(interface{ KeywordOnly() bool }); ok && source.KeywordOnly() && whereQuery(ctx) {
+		if groups := indexedPackageGroups(ctx, store); groups != nil {
+			r := packageResolver{ctx: ctx, groups: groups, owners: map[string]*graph.Node{}}
+			keep := opts.Keep
+			if keep == nil {
+				ctx = context.WithValue(ctx, canonicalOwnerKeepKey{}, true)
+			}
+			opts.Keep = func(n *graph.Node) bool {
+				if n.Type == graph.NodePackage {
+					if owner := r.owner(n); owner != nil && owner.ID != n.ID {
+						return false
+					}
+				}
+				return keep == nil || keep(n)
+			}
+			result, err := hybridPrepass(ctx, store, vs, query, opts)
+			if r.err != nil {
+				return nil, r.err
+			}
+			return result, err
+		}
 	}
 	nodes, e := store.QueryNodes(ctx, graph.NodeFilter{Type: graph.NodePackage})
 	if e != nil {
@@ -142,6 +213,9 @@ func hybridPackages(ctx context.Context, store graph.Store, vs VectorSearcher, q
 	owners := packageOwners(nodes)
 	if len(owners) < len(nodes) {
 		keep := opts.Keep
+		if keep == nil {
+			ctx = context.WithValue(ctx, canonicalOwnerKeepKey{}, true)
+		}
 		opts.Keep = func(n *graph.Node) bool {
 			if n.Type == graph.NodePackage {
 				if owner := owners[PackageKey(n)]; owner != nil && owner.ID != n.ID {
@@ -152,5 +226,5 @@ func hybridPackages(ctx context.Context, store graph.Store, vs VectorSearcher, q
 		}
 		vs = canonicalVectors{vs, owners}
 	}
-	return kitsearch.Hybrid(ctx, store, vs, query, opts)
+	return hybridPrepass(ctx, store, vs, query, opts)
 }

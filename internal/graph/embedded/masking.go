@@ -17,21 +17,28 @@ import (
 )
 
 type layerRuntime struct {
-	once    sync.Once
-	cache   *daemonlayers.Cache
-	edges   daemonlayers.EdgeCache
-	viewsMu sync.Mutex
-	views   map[string]*maskedView
+	once          sync.Once
+	cache         *daemonlayers.Cache
+	edges         daemonlayers.EdgeCache
+	viewsMu       sync.Mutex
+	views         map[string]*maskedView
+	physicalMu    sync.Mutex
+	physicalViews map[string]*maskedView
 }
 type readScope struct {
 	name  string
 	index *layers.Index
 }
 type maskedView struct {
-	store   *BranchStore
-	runtime *layerRuntime
-	scopes  []readScope
-	owners  map[string]int
+	physicalAggregate bool
+	aggregateMu       sync.Mutex
+	aggregates        map[string]*aggregateDelta
+	store             *BranchStore
+	runtime           *layerRuntime
+	scopes            []readScope
+	owners            map[string]int
+	cardinalityMu     sync.Mutex
+	cardinality       map[string]int
 }
 
 // layerView must run inside snapshotContext. Never treat a corrupt/missing

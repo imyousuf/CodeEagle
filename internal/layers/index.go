@@ -2,6 +2,7 @@ package layers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -29,6 +30,7 @@ type Index struct {
 	types         map[graph.NodeType][]string
 	tokens        map[string][]string
 	lookup        map[string]map[string][]string
+	lookupTerms   map[string][]string
 }
 
 func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Index, error) {
@@ -114,7 +116,11 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 	for _, fileNodes := range i.fileNodes {
 		for _, n := range fileNodes {
 			id := n.ID
-			for kind, values := range LookupValues(n) {
+			all := LookupValues(n)
+			for kind, values := range SearchLookupValues(n) {
+				all[kind] = values
+			}
+			for kind, values := range all {
 				if i.lookup[kind] == nil {
 					i.lookup[kind] = map[string][]string{}
 				}
@@ -123,6 +129,13 @@ func BuildIndex(ctx context.Context, cache *parsecache.Cache, m Manifest) (*Inde
 				}
 			}
 		}
+	}
+	i.lookupTerms = map[string][]string{}
+	for kind, values := range i.lookup {
+		for value := range values {
+			i.lookupTerms[kind] = append(i.lookupTerms[kind], value)
+		}
+		sort.Strings(i.lookupTerms[kind])
 	}
 	return i, nil
 }
@@ -138,6 +151,9 @@ func WithIndexBuildObserver(ctx context.Context, observe func(string)) context.C
 // same candidates. Directory ancestors support bounded prefix queries.
 func LookupValues(n *graph.Node) map[string][]string {
 	values := map[string][]string{"name": {n.Name}, "qualified": {n.QualifiedName}, "file": {n.FilePath}, "package": {n.Package}, "type": {string(n.Type)}}
+	if n.Type == graph.NodePackage {
+		values["package-group"] = []string{PackageGroupValue(filepath.Dir(n.FilePath), n.Name)}
+	}
 	values["word"] = kitsearch.Tokenize(n.Name)
 	if n.Type == graph.NodeAPIEndpoint {
 		values["endpoint-path"] = []string{n.Properties["path"]}
@@ -171,6 +187,12 @@ func LookupValues(n *graph.Node) map[string][]string {
 	return values
 }
 
+// PackageGroupValue distinguishes same-named packages in different folders.
+func PackageGroupValue(directory, name string) string {
+	data, _ := json.Marshal([]string{filepath.ToSlash(filepath.Clean(directory)), name})
+	return string(data)
+}
+
 // Lookup copies only indexed candidates, in stable ID order. match selects
 // vocabulary entries (not nodes), e.g. wildcard names or keyword prefixes.
 func (i *Index) Lookup(kind, value string, match func(string) bool) []*graph.Node {
@@ -178,6 +200,19 @@ func (i *Index) Lookup(kind, value string, match func(string) bool) []*graph.Nod
 	if match == nil {
 		for _, id := range i.lookup[kind][value] {
 			seen[id] = true
+		}
+	} else if kind == "where-word" {
+		terms := i.lookupTerms[kind]
+		start := sort.SearchStrings(terms, value)
+		for _, word := range terms[start:] {
+			if !strings.HasPrefix(word, value) {
+				break
+			}
+			if match(word) {
+				for _, id := range i.lookup[kind][word] {
+					seen[id] = true
+				}
+			}
 		}
 	} else {
 		for word, ids := range i.lookup[kind] {

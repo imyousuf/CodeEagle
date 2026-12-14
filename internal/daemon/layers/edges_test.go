@@ -16,6 +16,14 @@ func TestEdgesClonePreservesOwnersAndIsolation(t *testing.T) {
 	if !copy.Replaces("empty.go") || len(copy.Query("b", "")) != 1 {
 		t.Fatal("clone lost owners or adjacency")
 	}
+	paths := copy.ReplacedPaths()
+	if len(paths) != 1 || paths[0] != "empty.go" {
+		t.Fatalf("replaced paths %v", paths)
+	}
+	paths[0] = "mutated"
+	if !copy.Replaces("empty.go") {
+		t.Fatal("path enumeration aliases owners")
+	}
 	if original.Query("a", "")[0].Properties["graph_source"] != "old" {
 		t.Fatal("retag mutated original")
 	}

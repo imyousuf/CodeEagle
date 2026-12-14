@@ -15,11 +15,72 @@ import (
 
 type scanGuard struct {
 	*embedded.BranchStore
-	visits int
+	visits    int
+	scans     int
+	edgeReads int
+}
+
+func (s *scanGuard) GetEdges(ctx context.Context, id string, typ graph.EdgeType) ([]*graph.Edge, error) {
+	s.edgeReads++
+	return s.BranchStore.GetEdges(ctx, id, typ)
+}
+
+// Common prose must not decode every name match or read its edges before
+// rankWhere gets a chance to apply its bounded candidate selection.
+func TestWhereCommonWordScanGuard(t *testing.T) {
+	ctx := context.Background()
+	s, err := embedded.NewBranchStore(t.TempDir(), "main", []string{"main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	const count = 3000
+	nodes := make([]*graph.Node, count)
+	for i := range nodes {
+		nodes[i] = &graph.Node{ID: fmt.Sprintf("n%05d", i), Name: "Error", Type: graph.NodeFunction, FilePath: "errors.go"}
+	}
+	if err := s.ReplaceFile(ctx, "errors.go", nodes, nil); err != nil {
+		t.Fatal(err)
+	}
+	visits := 0
+	ctx = embedded.WithLookupObserver(ctx, func(scope string) {
+		if scope == "main" {
+			visits++
+		}
+	})
+	guard := &scanGuard{BranchStore: s}
+	raw, err := json.Marshal(WhereRequest{Question: "error"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handleWhere(ctx, guard, raw); err != nil {
+		t.Fatal(err)
+	}
+	if visits >= count || guard.edgeReads >= count {
+		t.Fatalf("common-word request visited %d main nodes and read edges %d times for %d matching nodes", visits, guard.edgeReads, count)
+	}
+	if guard.scans != 0 {
+		t.Fatalf("attempted %d whole-scope queries", guard.scans)
+	}
+	// The daemon presents main through a view even when the branch diff is
+	// empty. Its vector mask must preserve the keyword-only capability.
+	m := layers.Manifest{Metadata: layers.Metadata{Scope: "feature", RepositoryID: "repo"}, Files: map[string]layers.File{}}
+	if _, err := layers.NewStore(s.LayerStorage()).Replace(ctx, m, 0); err != nil {
+		t.Fatal(err)
+	}
+	visits = 0
+	view := s.View("feature", []string{"feature", "main"})
+	if _, err := handleWhere(ctx, view, raw); err != nil {
+		t.Fatal(err)
+	}
+	if visits > 200 {
+		t.Fatalf("empty layer decoded %d main nodes for a 40-result prepass", visits)
+	}
 }
 
 func (s *scanGuard) QueryNodes(ctx context.Context, f graph.NodeFilter) ([]*graph.Node, error) {
 	if f.Type == "" && f.FilePath == "" && f.Package == "" && f.NamePattern == "" && len(f.Properties) == 0 {
+		s.scans++
 		return nil, fmt.Errorf("unindexed query")
 	}
 	ns, err := s.BranchStore.QueryNodes(ctx, f)
@@ -86,7 +147,7 @@ func assertCodeVerbScanGuard(t *testing.T, ctx context.Context, s *embedded.Bran
 			t.Fatalf("lookup main visits %d", visits)
 		}
 	})
-	for _, method := range []string{"def", "outline", "explain", "pkg", "config", "impact", "flow"} {
+	for _, method := range []string{"def", "outline", "explain", "pkg", "config", "impact", "flow", "where", "tests"} {
 		t.Run(method, func(t *testing.T) {
 			mainVisits := 0
 			ctx := embedded.WithLookupObserver(ctx, func(scope string) {
@@ -106,6 +167,9 @@ func assertCodeVerbScanGuard(t *testing.T, ctx context.Context, s *embedded.Bran
 			v, _ := Lookup(method)
 			if _, err := v.Handle(ctx, guarded, raw); err != nil {
 				t.Fatal(err)
+			}
+			if guarded.scans != 0 {
+				t.Fatalf("attempted %d whole-scope queries (including swallowed errors)", guarded.scans)
 			}
 			if guarded.visits >= 100 {
 				t.Fatalf("visited whole graph: %d", guarded.visits)

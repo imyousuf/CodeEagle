@@ -182,18 +182,41 @@ func (v *maskedView) visibleNode(ctx context.Context, n *graph.Node, rank int) (
 	if scope.index == nil && n.Properties[parserShared] == "true" {
 		var result *graph.Node
 		err := v.store.read(ctx, func(txn *badger.Txn) error {
-			cs, err := sharedContributors(txn, scope.name, n.ID)
-			if err != nil {
-				return err
+			// One key-only reader per scope and snapshot. Most canonical
+			// sources survive, so those candidates need no contributor decode.
+			var it *badger.Iterator
+			held, cached := ctx.Value(snapshotKey{}).(snapshotTxn)
+			cached = cached && held.db == v.store.db
+			if cached {
+				it = held.sharedReaders[scope.name]
 			}
-			for i, path := range slices.Sorted(maps.Keys(cs)) {
-				if v.visible(path, rank) {
-					result = cs[path]
-					if i == 0 {
-						result = n
-					} // retain main's derived card/enrichment properties
-					break
+			if it == nil {
+				opts := badger.DefaultIteratorOptions
+				opts.Prefix = sharedKey("sn", scope.name)
+				opts.PrefetchValues = false
+				it = txn.NewIterator(opts)
+				if cached {
+					held.sharedReaders[scope.name] = it
+				} else {
+					defer it.Close()
 				}
+			}
+			prefix := sharedKey("sn", scope.name, n.ID)
+			first := true
+			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				path := strings.TrimSuffix(string(it.Item().Key()[len(prefix):]), "\x00")
+				if v.visible(path, rank) {
+					if first {
+						result = n
+						return nil // retain main's derived card/enrichment properties
+					}
+					result = &graph.Node{}
+					return it.Item().Value(func(data []byte) error { return json.Unmarshal(data, result) })
+				}
+				first = false
 			}
 			return nil
 		})

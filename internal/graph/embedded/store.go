@@ -41,10 +41,11 @@ type BranchStore struct {
 	path string
 	// borrowed marks a view over another store's handle, which that store
 	// owns and closes.
-	borrowed   bool
-	closeOnce  sync.Once
-	closeErr   error
-	afterClose func() error
+	borrowed      bool
+	closeOnce     sync.Once
+	closeErr      error
+	afterClose    func() error
+	searchUpgrade *searchUpgradeState
 }
 
 // View returns a store over the same database with its own write scope and
@@ -53,14 +54,15 @@ type BranchStore struct {
 // view's Close does nothing; closing the original closes both.
 func (s *BranchStore) View(write string, reads []string) *BranchStore {
 	return &BranchStore{
-		db:           s.db,
-		notify:       s.notify,
-		layerRuntime: s.layerRuntime,
-		physical:     s.physical,
-		writeBranch:  write,
-		readBranches: append([]string(nil), reads...),
-		path:         s.path,
-		borrowed:     true,
+		db:            s.db,
+		notify:        s.notify,
+		layerRuntime:  s.layerRuntime,
+		physical:      s.physical,
+		writeBranch:   write,
+		readBranches:  append([]string(nil), reads...),
+		path:          s.path,
+		borrowed:      true,
+		searchUpgrade: s.searchUpgrade,
 	}
 }
 
@@ -92,7 +94,16 @@ func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchS
 		db.Close()
 		return nil, err
 	}
-	return &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
+	if err := backfillPackageGroups(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	s := &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}
+	if err := s.startSearchUpgrade(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // NewReadOnlyBranchStore opens a BadgerDB-backed graph store in read-only mode,
@@ -102,23 +113,6 @@ func NewBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchS
 func NewReadOnlyBranchStore(dbPath, writeBranch string, readBranches []string) (*BranchStore, error) {
 	db, err := openBadgerReadOnly(dbPath)
 	if err != nil {
-		return nil, err
-	}
-	if err := db.View(func(txn *badger.Txn) error { _, err := txn.Get([]byte(lookupSchemaKey)); return err }); errors.Is(err, badger.ErrKeyNotFound) {
-		db.Close()
-		writer, err := NewBranchStore(dbPath, writeBranch, readBranches)
-		if err != nil {
-			return nil, err
-		}
-		if err := writer.Close(); err != nil {
-			return nil, err
-		}
-		db, err = openBadgerReadOnly(dbPath)
-		if err != nil {
-			return nil, err
-		}
-	} else if err != nil {
-		db.Close()
 		return nil, err
 	}
 	return &BranchStore{db: db, notify: newNotifications(), layerRuntime: &layerRuntime{}, writeBranch: writeBranch, readBranches: readBranches, path: dbPath}, nil
@@ -413,7 +407,11 @@ func getNodeInTxn(txn *badger.Txn, branch, id string) (*graph.Node, error) {
 }
 
 func (s *BranchStore) QueryNodes(ctx context.Context, filter graph.NodeFilter) ([]*graph.Node, error) {
-	if kind, value, match := layers.LookupFilter(filter); kind != "" {
+	ready, err := s.indexReady(ctx, lookupSchemaKey)
+	if err != nil {
+		return nil, err
+	}
+	if kind, value, match := layers.LookupFilter(filter); ready && kind != "" {
 		nodes, err := s.lookupNodes(ctx, kind, value, match, func(n *graph.Node) bool { return graph.Matches(n, filter) })
 		if err != nil {
 			return nil, err
@@ -540,7 +538,7 @@ func (s *BranchStore) AddEdge(_ context.Context, edge *graph.Edge) error {
 				}
 			}
 		}
-		if err := txn.Set(edgeKey(b, edge.ID), data); err != nil {
+		if err := (fileMutation{key: edgeKey(b, edge.ID), value: data}).apply(txn); err != nil {
 			return err
 		}
 		if err := txn.Set(indexEdgeKey(b, edge.SourceID, edge.Type, edge.ID), nil); err != nil {
@@ -582,7 +580,7 @@ func deleteEdgeInTxn(txn *badger.Txn, branch, id string) error {
 			return err
 		}
 	}
-	return txn.Delete(edgeKey(branch, id))
+	return (fileMutation{key: edgeKey(branch, id), remove: true}).apply(txn)
 }
 
 func (s *BranchStore) GetEdges(ctx context.Context, nodeID string, edgeType graph.EdgeType) ([]*graph.Edge, error) {
@@ -828,6 +826,10 @@ func (s *BranchStore) Close() error {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		if s.searchUpgrade != nil {
+			s.searchUpgrade.cancel()
+			<-s.searchUpgrade.done
+		}
 		s.closeErr = s.db.Close()
 		if s.afterClose != nil {
 			s.closeErr = errors.Join(s.closeErr, s.afterClose())

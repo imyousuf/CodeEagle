@@ -27,7 +27,7 @@ func TestIndexedFileUsesWinningPhysicalVersion(t *testing.T) {
 	for _, tc := range []struct {
 		method, target string
 		op             operation
-	}{{"outline", "main/a.go", outline}, {"outline", "feature/a.go", outline}, {"pkg", "main", packageView}, {"pkg", "feature", packageView}} {
+	}{{"outline", "main/a.go", outline}, {"outline", "feature/a.go", outline}, {"pkg", "main", packageView}, {"pkg", "feature", packageView}, {"tests", "main/a.go", testsView}, {"tests", "feature/a.go", testsView}, {"tests", "Alpha", testsView}} {
 		raw, _ := json.Marshal(Request{Target: tc.target})
 		want, err := wholeGraphHandler(tc.method, tc.op)(ctx, view, raw)
 		if err != nil {
@@ -79,6 +79,7 @@ func TestIndexedVerbByteEquivalence(t *testing.T) {
 		{"def", define, Request{Names: []string{"Target", "helper", "missing"}, Body: true}},
 		{"outline", outline, Request{Names: []string{"example.go", "./example.go", "./", ".", "missing"}}},
 		{"explain", explain, Request{Names: []string{"Target", "helper", "missing"}}},
+		{"tests", testsView, Request{Names: []string{"Target", "helper", "example.go", "missing"}}},
 		{"pkg", packageView, Request{Names: []string{"sample", ".", "missing"}}},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
@@ -104,10 +105,10 @@ func TestIndexedVerbByteEquivalence(t *testing.T) {
 			if !bytes.Equal(gotText.Bytes(), wantText.Bytes()) {
 				t.Fatalf("rendered response differs\ngot: %s\nwant: %s", &gotText, &wantText)
 			}
-			// Legacy explain appends its Files inventory while iterating maps.
+			// Legacy explain/tests append their Files inventory while iterating maps.
 			// Compare that existing unordered field as a multiset; all other
 			// payload fields and the rendered answer remain byte-exact.
-			if tc.method == "explain" {
+			if tc.method == "explain" || tc.method == "tests" {
 				canonical := func(raw json.RawMessage) json.RawMessage {
 					var result Result
 					if err := json.Unmarshal(raw, &result); err != nil {

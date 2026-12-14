@@ -66,7 +66,7 @@ func (s *BranchStore) ReplaceLinkedEdges(ctx context.Context, path string, edges
 				return err
 			}
 			for _, pair := range []struct{ k, v []byte }{{edgeKey(s.writeBranch, copy.ID), data}, {indexEdgeKey(s.writeBranch, copy.SourceID, copy.Type, copy.ID), nil}, {indexReverseEdgeKey(s.writeBranch, copy.TargetID, copy.Type, copy.ID), nil}, {fileIndexKey(prefixOwner, s.writeBranch, path, copy.ID), nil}} {
-				if err := txn.Set(pair.k, pair.v); err != nil {
+				if err := (fileMutation{key: pair.k, value: pair.v}).apply(txn); err != nil {
 					return err
 				}
 			}

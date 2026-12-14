@@ -2,10 +2,112 @@ package search
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph/memstore"
 	"testing"
 )
+
+type packageGuard struct {
+	*embedded.BranchStore
+	broad int
+}
+
+type pendingPackageGroups struct{ *packageGuard }
+
+func (pendingPackageGroups) PackageGroupsReady(context.Context) (bool, error) { return false, nil }
+
+func (s *packageGuard) QueryNodes(ctx context.Context, f graph.NodeFilter) ([]*graph.Node, error) {
+	if f.Type == graph.NodePackage && f.FilePath == "" && f.NamePattern == "" && f.Package == "" {
+		s.broad++
+	}
+	return s.BranchStore.QueryNodes(ctx, f)
+}
+
+type keywordOnlyVectors struct{ fakeVectors }
+
+func (keywordOnlyVectors) KeywordOnly() bool { return true }
+
+func TestKeywordOnlyCanonicalOwnersUseGroups(t *testing.T) {
+	s, err := embedded.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := WithWhere(context.Background())
+	for i := 0; i < 100; i++ {
+		if err := s.AddNode(ctx, &graph.Node{ID: fmt.Sprintf("unrelated%d", i), Type: graph.NodePackage, Name: "unrelated", FilePath: fmt.Sprintf("unrelated%d/a.go", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []*graph.Node{
+		{ID: "a", Type: graph.NodePackage, Name: "retry", FilePath: "p/a.go", Properties: map[string]string{"summary_owner": "z"}},
+		{ID: "z", Type: graph.NodePackage, Name: "retry", FilePath: "p/z.go"},
+		{ID: "other", Type: graph.NodePackage, Name: "retry", FilePath: "other/a.go"},
+		{ID: "external-test", Type: graph.NodePackage, Name: "retry_test", FilePath: "p/test.go"},
+	} {
+		if err := s.AddNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard := &packageGuard{BranchStore: s}
+	for _, query := range []string{"retry", "nothing"} {
+		opts := HybridOptions{Limit: 10, Boost: CodeNodeTypes}
+		want, err := hybridPackages(ctx, struct{ graph.Store }{s}, &keywordOnlyVectors{}, query, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := hybridPackages(ctx, guard, &keywordOnlyVectors{}, query, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _ := json.Marshal(want)
+		b, _ := json.Marshal(got)
+		if string(a) != string(b) {
+			t.Fatalf("got %s\nwant %s", b, a)
+		}
+	}
+	if guard.broad != 0 {
+		t.Fatalf("scanned all packages %d times", guard.broad)
+	}
+	_, err = hybridPackages(ctx, pendingPackageGroups{guard}, &keywordOnlyVectors{}, "retry", HybridOptions{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guard.broad != 1 {
+		t.Fatalf("pending upgrade used %d owner scans, want one", guard.broad)
+	}
+}
+
+func BenchmarkKeywordOnlyPackageOwners(b *testing.B) {
+	s, err := embedded.NewStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	ctx := WithWhere(context.Background())
+	for i := 0; i < 5000; i++ {
+		if err := s.AddNode(ctx, &graph.Node{ID: fmt.Sprint(i), Type: graph.NodePackage, Name: "main", FilePath: fmt.Sprintf("service%d/main.go", i)}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for _, indexed := range []bool{false, true} {
+		b.Run(fmt.Sprintf("indexed=%t", indexed), func(b *testing.B) {
+			b.ReportAllocs()
+			var vectors VectorSearcher = &fakeVectors{}
+			if indexed {
+				vectors = &keywordOnlyVectors{}
+			}
+			for i := 0; i < b.N; i++ {
+				if _, err := hybridPackages(ctx, s, vectors, "missingname", HybridOptions{Limit: 10}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestCanonicalPackages(t *testing.T) {
 	a := &graph.Node{ID: "a", Type: graph.NodePackage, Name: "p", FilePath: "p/a.go", Properties: map[string]string{"summary_owner": "z"}}

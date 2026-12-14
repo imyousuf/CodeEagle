@@ -166,6 +166,13 @@ func scopeCardinality(txn *badger.Txn, scopes map[string]bool, union bool) (int,
 func (s *BranchStore) KeywordCandidates(ctx context.Context, terms []string) (*search.Candidates, error) {
 	ctx, done := s.snapshotContext(ctx)
 	defer done()
+	ready, e := s.indexReady(ctx, lookupSchemaKey)
+	if e != nil {
+		return nil, e
+	}
+	if !ready {
+		return search.ScanCandidates(ctx, s, terms)
+	}
 	c := &search.Candidates{Packages: make([][]*graph.Node, len(terms))}
 	seen := map[string]bool{}
 	for j, term := range terms {
@@ -208,6 +215,11 @@ func (s *BranchStore) KeywordCandidates(ctx context.Context, terms []string) (*s
 		}
 		c.Scanned = n
 		if v == nil {
+			// With one physical scope there is no lower-scope shadow to
+			// reconcile. The indexed lookup already decoded the winning nodes.
+			if len(s.readBranches) == 1 {
+				return nil
+			}
 			c.Scanned = 0
 			for _, scope := range s.readBranches {
 				count, err := scopeCardinality(txn, map[string]bool{scope: true}, false)
@@ -247,72 +259,80 @@ func (s *BranchStore) KeywordCandidates(ctx context.Context, terms []string) (*s
 			}
 			return nil
 		}
-		affected := map[string]bool{}
-		overlay := map[string]bool{}
-		for rank, scope := range v.scopes {
-			if scope.index == nil {
-				continue
-			}
-			for _, node := range scope.index.Nodes() {
-				affected[node.ID] = true
-				node, err = v.visibleNode(ctx, node, rank)
-				if err != nil {
-					return err
+		baseCount := c.Scanned
+		delta, err := v.cardinalityDelta(ctx, func() (int, error) {
+			err := func() error {
+				affected := map[string]bool{}
+				overlay := map[string]bool{}
+				for rank, scope := range v.scopes {
+					if scope.index == nil {
+						continue
+					}
+					for _, node := range scope.index.Nodes() {
+						affected[node.ID] = true
+						node, err = v.visibleNode(ctx, node, rank)
+						if err != nil {
+							return err
+						}
+						if node != nil {
+							overlay[node.ID] = true
+						}
+					}
 				}
-				if node != nil {
-					overlay[node.ID] = true
+				for path := range v.owners {
+					for scope := range physical {
+						ids, err := lookupIDs(txn, scope, "file", path, nil)
+						if err != nil {
+							return err
+						}
+						for _, id := range ids {
+							affected[id] = true
+						}
+						// Shared structural nodes can survive a masked canonical source file.
+						prefix := sharedKey("sf", scope, path)
+						opts := badger.DefaultIteratorOptions
+						opts.PrefetchValues = false
+						it := txn.NewIterator(opts)
+						for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+							affected[strings.TrimSuffix(string(it.Item().Key()[len(prefix):]), "\x00")] = true
+						}
+						it.Close()
+					}
 				}
-			}
-		}
-		for path := range v.owners {
-			for scope := range physical {
-				ids, err := lookupIDs(txn, scope, "file", path, nil)
-				if err != nil {
-					return err
+				for id := range affected {
+					existed, visible := false, false
+					for rank, scope := range v.scopes {
+						if scope.index != nil {
+							continue
+						}
+						observeLookup(ctx, scope.name)
+						node, err := getNodeInTxn(txn, scope.name, id)
+						if errors.Is(err, badger.ErrKeyNotFound) {
+							continue
+						}
+						if err != nil {
+							return err
+						}
+						existed = true
+						node, err = v.visibleNode(ctx, node, rank)
+						if err != nil {
+							return err
+						}
+						visible = visible || node != nil
+					}
+					if existed {
+						c.Scanned--
+					}
+					if visible || overlay[id] {
+						c.Scanned++
+					}
 				}
-				for _, id := range ids {
-					affected[id] = true
-				}
-				// Shared structural nodes can survive a masked canonical source file.
-				prefix := sharedKey("sf", scope, path)
-				opts := badger.DefaultIteratorOptions
-				opts.PrefetchValues = false
-				it := txn.NewIterator(opts)
-				for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-					affected[strings.TrimSuffix(string(it.Item().Key()[len(prefix):]), "\x00")] = true
-				}
-				it.Close()
-			}
-		}
-		for id := range affected {
-			existed, visible := false, false
-			for rank, scope := range v.scopes {
-				if scope.index != nil {
-					continue
-				}
-				observeLookup(ctx, scope.name)
-				node, err := getNodeInTxn(txn, scope.name, id)
-				if errors.Is(err, badger.ErrKeyNotFound) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				existed = true
-				node, err = v.visibleNode(ctx, node, rank)
-				if err != nil {
-					return err
-				}
-				visible = visible || node != nil
-			}
-			if existed {
-				c.Scanned--
-			}
-			if visible || overlay[id] {
-				c.Scanned++
-			}
-		}
-		return nil
+				return nil
+			}()
+			return c.Scanned - baseCount, err
+		})
+		c.Scanned = baseCount + delta
+		return err
 	})
 	return c, err
 }

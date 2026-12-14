@@ -233,7 +233,7 @@ func (s *BranchStore) migrateBranch(_ context.Context, branch string, repoRoots 
 			return fmt.Errorf("marshal edge %s: %w", ee.newID, err)
 		}
 		err = s.update(func(txn *badger.Txn) error {
-			if err := txn.Set(edgeKey(branch, ee.newID), data); err != nil {
+			if err := (fileMutation{key: edgeKey(branch, ee.newID), value: data}).apply(txn); err != nil {
 				return err
 			}
 			if err := txn.Set(indexEdgeKey(branch, ee.edge.SourceID, ee.edge.Type, ee.newID), nil); err != nil {

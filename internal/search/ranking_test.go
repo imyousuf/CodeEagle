@@ -3,8 +3,10 @@ package search
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -12,6 +14,108 @@ import (
 	"github.com/imyousuf/CodeEagle/internal/parser/golang"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
+
+func TestQueryMatchCreditsEqualLegacy(t *testing.T) {
+	terms := []string{"change", "changing", "handle", "handling", "config", "settings", "rebuild", "rebuilt", "auth", "authentication", "initialize", "init", "delete", "removing", "error", "errors", "class", "classes", "new", "adding", "abc", "abcdefghijkl"}
+	c := newQueryCredits(terms)
+	tokens := append(append([]string{}, terms...), "chang", "handl", "configuration", "erroneous", "abcde", "abcdefghijklmnop", "reindex", "changed", "removes")
+	for _, token := range tokens {
+		for i, term := range terms {
+			want := countMatches([]string{token}, term)
+			if got := c.credits(token)[i]; got != want {
+				t.Fatalf("%s/%s got %g want %g", term, token, got, want)
+			}
+		}
+	}
+}
+
+// Frozen pre-cache arithmetic: match every field against every query term.
+func bm25LegacyOracle(hits []Hit, terms []string) map[string]float64 {
+	out := map[string]float64{}
+	docs := make([]struct {
+		name, qual, doc, calls []string
+		dl                     float64
+	}, len(hits))
+	var sum float64
+	count := 0
+	for i, h := range hits {
+		if h.Node != nil {
+			docs[i] = nodeFields(h.Node)
+			sum += docs[i].dl
+			count++
+		}
+	}
+	if count == 0 {
+		return out
+	}
+	avg := sum / float64(count)
+	if avg == 0 {
+		avg = 1
+	}
+	for _, term := range terms {
+		tf := make([]float64, len(hits))
+		df := 0
+		for i, h := range hits {
+			if h.Node == nil {
+				continue
+			}
+			f := docs[i]
+			tf[i] = 3*countMatches(f.name, term) + 2*countMatches(f.qual, term) + countMatches(f.doc, term) + .5*countMatches(f.calls, term)
+			if tf[i] > 0 {
+				df++
+			}
+		}
+		if df == 0 {
+			continue
+		}
+		idf := math.Log(1 + (float64(count)-float64(df)+.5)/(float64(df)+.5))
+		for i, h := range hits {
+			if h.Node == nil || tf[i] == 0 {
+				continue
+			}
+			norm := 1 - bm25B + bm25B*docs[i].dl/avg
+			sat := (tf[i] * (bm25K1 + 1)) / (tf[i] + bm25K1*norm)
+			out[h.Node.ID] += idf * sat
+		}
+	}
+	return out
+}
+
+func bm25LongQueryFixture() ([]Hit, []string) {
+	var hits []Hit
+	for i := 0; i < 2500; i++ {
+		hits = append(hits, Hit{Node: &graph.Node{ID: fmt.Sprint(i), Name: fmt.Sprintf("HandleRequest%d", i), QualifiedName: "auth.Service.HandleRequest", Package: "authentication",
+			FilePath:   fmt.Sprintf("services/service%d/handlers/request%d.go", i/100, i),
+			DocComment: "Validate the request, initialize settings and create a new session. Return errors when authentication fails; retry rebuilding the cache after configuration changes.",
+			Signature:  "func(ctx context.Context, request *Request) (*Response, error)",
+			Properties: map[string]string{"unresolved_calls": "ValidateRequest,InitializeSession,RebuildCache,HandleError"}}})
+	}
+	return hits, QueryTerms("where does the service validate authentication requests and initialize settings before creating sessions or rebuilding the configuration cache after errors")
+}
+
+func TestBM25CachedScoresExactlyMatchLegacy(t *testing.T) {
+	hits, terms := bm25LongQueryFixture()
+	hits = append(hits, Hit{}, Hit{Node: &graph.Node{ID: "empty"}})
+	want := bm25LegacyOracle(hits, terms)
+	got := bm25Scores(hits, terms)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("cached BM25 changed exact scores")
+	}
+}
+
+func BenchmarkBM25LongQuery(b *testing.B) {
+	hits, terms := bm25LongQueryFixture()
+	b.Run("legacy", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			bm25LegacyOracle(hits, terms)
+		}
+	})
+	b.Run("cached", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			bm25Scores(hits, terms)
+		}
+	})
+}
 
 func TestIdentifiersAndSynonyms(t *testing.T) {
 	if got := identifiers("Where is the vector index rebuilt"); len(got) != 0 {

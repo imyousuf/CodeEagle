@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/imyousuf/CodeEagle/internal/graph/embedded"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -31,27 +32,12 @@ const (
 // synonymGroups are the code words that should find each other. Short,
 // ubiquitous members (new, add, init, auth) are not used to pull extra
 // nodes; they still match a node that is already a candidate.
-var synonymGroups = [][]string{
-	{"rebuild", "rebuilt", "reindex"},
-	{"init", "initialize"},
-	{"config", "settings"},
-	{"auth", "authentication"},
-	{"delete", "remove"},
-	{"create", "new", "add"},
-	{"handler", "handle", "route"},
-}
+var synonymGroups = layers.SearchSynonymGroups
 
 var hyphenated = regexp.MustCompile(`([A-Za-z])-([A-Za-z])`)
 
 func canonSynonym(term string) string {
-	for _, g := range synonymGroups {
-		for _, w := range g {
-			if w == term {
-				return g[0]
-			}
-		}
-	}
-	return ""
+	return layers.SearchSynonym(term)
 }
 
 // retrievalSynonym is a group member long enough to search for on its own.
@@ -61,54 +47,11 @@ func retrievalSynonym(term string) bool {
 }
 
 func lightStem(w string) string {
-	if len(w) < 5 {
-		return w
-	}
-	switch {
-	case strings.HasSuffix(w, "ing") && len(w)-3 >= 4:
-		stem := strings.TrimSuffix(w, "ing")
-		if len(stem) >= 2 && stem[len(stem)-1] == stem[len(stem)-2] {
-			stem = stem[:len(stem)-1]
-		}
-		if len(stem) >= 4 {
-			return stem
-		}
-	case strings.HasSuffix(w, "ied") && len(w)-3 >= 3:
-		return strings.TrimSuffix(w, "ied") + "y"
-	case strings.HasSuffix(w, "ies") && len(w)-3 >= 3:
-		return strings.TrimSuffix(w, "ies") + "y"
-	case strings.HasSuffix(w, "ed") && len(w) >= 6 && w[len(w)-3] == 'e':
-		return w[:len(w)-1]
-	case strings.HasSuffix(w, "ed") && len(w)-2 >= 4:
-		stem := strings.TrimSuffix(w, "ed")
-		if len(stem) >= 5 && stem[len(stem)-1] == stem[len(stem)-2] {
-			stem = stem[:len(stem)-1]
-		}
-		return stem
-	case strings.HasSuffix(w, "es") && len(w)-2 >= 4:
-		stem := strings.TrimSuffix(w, "es")
-		if strings.HasSuffix(stem, "ch") || strings.HasSuffix(stem, "sh") ||
-			strings.HasSuffix(stem, "ss") || strings.HasSuffix(stem, "x") ||
-			strings.HasSuffix(stem, "z") {
-			return stem
-		}
-		return strings.TrimSuffix(w, "s")
-	case strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") && len(w)-1 >= 4:
-		return strings.TrimSuffix(w, "s")
-	}
-	return w
+	return layers.SearchStem(w)
 }
 
 func canonStemSynonym(stem string) string {
-	if c := canonSynonym(stem); c != "" {
-		return c
-	}
-	if len(stem) >= 4 {
-		if c := canonSynonym(stem + "e"); c != "" {
-			return c
-		}
-	}
-	return ""
+	return layers.SearchStemSynonym(stem)
 }
 
 func tokensMatch(term, token string) bool {
@@ -671,15 +614,62 @@ func directoryPrior(n *graph.Node, terms []string) float64 {
 }
 
 func bm25Scores(hits []Hit, terms []string) map[string]float64 {
+	return bm25ScoresCached(hits, terms, newQueryCredits(terms))
+}
+
+// Query expansion is immutable. Repeated document tokens reuse numeric
+// credits, including across graph-expansion rescoring in the same request.
+type queryTerm struct{ word, stem, syn, stemSyn string }
+type queryCredits struct {
+	terms  []queryTerm
+	tokens map[string][]float64
+}
+
+func newQueryCredits(terms []string) *queryCredits {
+	c := &queryCredits{tokens: map[string][]float64{}}
+	for _, term := range terms {
+		stem := lightStem(term)
+		c.terms = append(c.terms, queryTerm{term, stem, canonSynonym(term), canonStemSynonym(stem)})
+	}
+	return c
+}
+func (c *queryCredits) credits(token string) []float64 {
+	if got, ok := c.tokens[token]; ok {
+		return got
+	}
+	stem := lightStem(token)
+	syn, stemSyn := canonSynonym(token), canonStemSynonym(stem)
+	got := make([]float64, len(c.terms))
+	for i, t := range c.terms {
+		match := t.word == token || t.stem == stem || (len(t.stem) >= 4 && len(stem) >= 4 && (t.stem+"e" == stem || stem+"e" == t.stem)) || (t.syn != "" && t.syn == syn) || (t.stemSyn != "" && t.stemSyn == stemSyn)
+		switch {
+		case match:
+			got[i] = 1
+		case len(t.stem) >= 5 && strings.HasPrefix(token, t.stem):
+			got[i] = PrefixCredit
+		case len(token) >= 5 && strings.HasPrefix(t.stem, token):
+			got[i] = PrefixCredit * .8
+		}
+	}
+	c.tokens[token] = got
+	return got
+}
+func (c *queryCredits) counts(tokens []string) []float64 {
+	out := make([]float64, len(c.terms))
+	for _, token := range tokens {
+		for i, credit := range c.credits(token) {
+			out[i] += credit
+		}
+	}
+	return out
+}
+func bm25ScoresCached(hits []Hit, terms []string, credits *queryCredits) map[string]float64 {
 	out := map[string]float64{}
 	if len(terms) == 0 || len(hits) == 0 {
 		return out
 	}
-	type fields struct {
-		name, qual, doc, calls []string
-		dl                     float64
-	}
-	docs := make([]fields, len(hits))
+	docLengths := make([]float64, len(hits))
+	weights := make([][]float64, len(hits))
 	var sumDL float64
 	nDoc := 0
 	for i, h := range hits {
@@ -687,7 +677,12 @@ func bm25Scores(hits []Hit, terms []string) map[string]float64 {
 			continue
 		}
 		f := nodeFields(h.Node)
-		docs[i] = f
+		docLengths[i] = f.dl
+		name, qual, doc, calls := credits.counts(f.name), credits.counts(f.qual), credits.counts(f.doc), credits.counts(f.calls)
+		weights[i] = make([]float64, len(terms))
+		for j := range terms {
+			weights[i][j] = 3*name[j] + 2*qual[j] + doc[j] + .5*calls[j]
+		}
 		sumDL += f.dl
 		nDoc++
 	}
@@ -698,15 +693,14 @@ func bm25Scores(hits []Hit, terms []string) map[string]float64 {
 	if avg == 0 {
 		avg = 1
 	}
-	for _, term := range terms {
+	for termIndex := range terms {
 		df := 0
 		tf := make([]float64, len(hits))
 		for i, h := range hits {
 			if h.Node == nil {
 				continue
 			}
-			f := docs[i]
-			w := 3*countMatches(f.name, term) + 2*countMatches(f.qual, term) + countMatches(f.doc, term) + 0.5*countMatches(f.calls, term)
+			w := weights[i][termIndex]
 			tf[i] = w
 			if w > 0 {
 				df++
@@ -720,7 +714,7 @@ func bm25Scores(hits []Hit, terms []string) map[string]float64 {
 			if h.Node == nil || tf[i] == 0 {
 				continue
 			}
-			norm := 1 - bm25B + bm25B*docs[i].dl/avg
+			norm := 1 - bm25B + bm25B*docLengths[i]/avg
 			sat := (tf[i] * (bm25K1 + 1)) / (tf[i] + bm25K1*norm)
 			out[h.Node.ID] += idf * sat
 		}
@@ -799,33 +793,7 @@ type identQ struct {
 // forEachToken invokes fn for each lower-cased identifier/word token in s,
 // matching Tokenize's splitting rules without allocating a token slice.
 func forEachToken(s string, fn func(string)) {
-	if s == "" {
-		return
-	}
-	var buf [64]rune
-	cur := buf[:0]
-	flush := func() {
-		if len(cur) > 0 {
-			fn(strings.ToLower(string(cur)))
-			cur = cur[:0]
-		}
-	}
-	runes := []rune(s)
-	for i, r := range runes {
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			flush()
-			continue
-		}
-		if len(cur) > 0 && unicode.IsUpper(r) {
-			prev := cur[len(cur)-1]
-			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
-			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-				flush()
-			}
-		}
-		cur = append(cur, r)
-	}
-	flush()
+	layers.EachSearchToken(s, fn)
 }
 
 type termMatcher struct {
@@ -914,11 +882,49 @@ func (m *termMatcher) matchToken(tok string, hit func(idx int)) {
 // rankWhere scores a where question over the graph, not only the names the
 // kit already matched. Nil means the caller should keep the ordinary ranking.
 func rankWhere(ctx context.Context, store graph.Store, query string, res *HybridResult, opts HybridOptions, idents, extras, terms []string) *HybridResult {
-	nodes, err := store.QueryNodes(ctx, graph.NodeFilter{})
-	if err != nil || len(nodes) == 0 {
+	if ctx.Value(whereAggregateKey{}) == nil && opts.Keep == nil && opts.Package == "" {
+		if provider, ok := store.(aggregateStore); ok {
+			var ranked *HybridResult
+			supported, err := provider.WithSearchAggregate(ctx, func(a *embedded.SearchAggregate) error {
+				for _, term := range append(append([]string{}, terms...), extras...) {
+					if len(term) >= 256 {
+						return errAggregateFallback
+					}
+				}
+				for _, hit := range res.Results {
+					if hit.Node != nil {
+						id, err := a.Ordinal(hit.Node.ID)
+						if err != nil {
+							return err
+						}
+						if id == 0 {
+							return errAggregateFallback
+						}
+					}
+				}
+				ranked = rankWhere(context.WithValue(a.Context(), whereAggregateKey{}, a), store, query, res, opts, idents, extras, terms)
+				return nil
+			})
+			if supported && err == nil {
+				return ranked
+			}
+		}
+	}
+	bmTerms := terms
+	if len(bmTerms) == 0 {
+		bmTerms = append([]string{}, extras...)
+	}
+	acquisitionTerms := bmTerms
+	aggregate, _ := ctx.Value(whereAggregateKey{}).(*embedded.SearchAggregate)
+	if aggregate != nil {
+		acquisitionTerms = nil
+	}
+	nodes, corpusSize, indexed, err := whereCandidateNodes(ctx, store, acquisitionTerms, idents)
+	if err != nil || corpusSize == 0 {
 		return nil
 	}
 	byID := make(map[string]*graph.Node, len(nodes))
+	externalIDs := map[string]bool{}
 	fileNodeByPath := make(map[string]*graph.Node)
 	for _, n := range nodes {
 		if n != nil && n.ID != "" {
@@ -930,10 +936,21 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	}
 	for _, h := range res.Results {
 		if h.Node != nil && h.Node.ID != "" && byID[h.Node.ID] == nil {
-			byID[h.Node.ID] = h.Node
-			nodes = append(nodes, h.Node)
-			if h.Node.Type == graph.NodeFile && h.Node.FilePath != "" {
-				fileNodeByPath[h.Node.FilePath] = h.Node
+			n := h.Node
+			if indexed {
+				if stored, e := store.GetNode(ctx, n.ID); e == nil && stored != nil {
+					n = stored
+				} else {
+					corpusSize++
+					externalIDs[n.ID] = true
+				}
+			} else {
+				corpusSize++
+			}
+			byID[n.ID] = n
+			nodes = append(nodes, n)
+			if n.Type == graph.NodeFile && n.FilePath != "" {
+				fileNodeByPath[n.FilePath] = n
 			}
 		}
 	}
@@ -946,16 +963,21 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 		if n := byID[id]; n != nil {
 			return n
 		}
-		if fetched >= maxFetchedNodes {
+		if !indexed && fetched >= maxFetchedNodes {
 			return nil
 		}
-		fetched++
+		if !indexed {
+			fetched++
+		}
 		n, err := store.GetNode(ctx, id)
 		if err != nil || n == nil || n.ID == "" {
 			return nil
 		}
 		byID[n.ID] = n
 		nodes = append(nodes, n)
+		if !indexed {
+			corpusSize++
+		}
 		return n
 	}
 
@@ -1100,15 +1122,38 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	for id := range callers {
 		delete(normCallers, id)
 	}
+	var aggregateDF []int
+	if aggregate != nil {
+		pins := map[string]bool{}
+		for _, set := range []map[string]bool{defs, normDefs, callers, normCallers} {
+			for id := range set {
+				pins[id] = true
+			}
+		}
+		selected, df, err := selectWhereAggregate(aggregate, bmTerms, opts, allowTestExpand, corpusSize, pins)
+		if err != nil {
+			return nil
+		}
+		aggregateDF = df
+		nodes = selected
+		for _, n := range nodes {
+			byID[n.ID] = n
+			if n.Type == graph.NodeFile && n.FilePath != "" {
+				fileNodeByPath[n.FilePath] = n
+			}
+		}
+	}
 
-	bmTerms := terms
-	if len(bmTerms) == 0 {
-		bmTerms = append([]string{}, extras...)
+	if indexed {
+		orderWhereCandidates(store, nodes, externalIDs)
 	}
 	matcher := newTermMatcher(bmTerms)
 	useMask := len(bmTerms) <= 64
 
 	df := make([]int, len(bmTerms))
+	if aggregateDF != nil {
+		copy(df, aggregateDF)
+	}
 	type matchedNode struct {
 		n        *graph.Node
 		hits     int
@@ -1139,7 +1184,9 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 				if allMask&bit == 0 {
 					allMask |= bit
 					hitsN++
-					df[idx]++
+					if aggregateDF == nil {
+						df[idx]++
+					}
 				}
 				if core {
 					coreMask |= bit
@@ -1148,7 +1195,9 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 				if !allSeen[idx] {
 					allSeen[idx] = true
 					hitsN++
-					df[idx]++
+					if aggregateDF == nil {
+						df[idx]++
+					}
 				}
 				if core && !coreSeen[idx] {
 					coreSeen[idx] = true
@@ -1166,24 +1215,7 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 				})
 			})
 		}
-		scanField(n.Name, true)
-		scanField(n.QualifiedName, true)
-		scanField(n.Package, true)
-		scanField(n.FilePath, true)
-		scanField(n.DocComment, true)
-		scanField(n.Signature, false)
-		if n.Properties != nil {
-			for _, key := range []string{"path", "full_path", "http_method", "handler", "prefix", graph.PropArchRole, "implements", "bases"} {
-				if v := n.Properties[key]; v != "" {
-					scanField(v, true)
-				}
-			}
-			for _, key := range []string{"unresolved_calls", "fields", "methods", "receiver", "class"} {
-				if v := n.Properties[key]; v != "" {
-					scanField(v, false)
-				}
-			}
-		}
+		layers.EachSearchField(n, scanField)
 		pinned := defs[n.ID] || normDefs[n.ID] || callers[n.ID] || normCallers[n.ID]
 		if hitsN > 0 || pinned {
 			matched = append(matched, matchedNode{
@@ -1198,7 +1230,7 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	if len(matched) == 0 {
 		return nil
 	}
-	rareCut := len(nodes) / 8
+	rareCut := corpusSize / 8
 	if rareCut < 40 {
 		rareCut = 40
 	}
@@ -1269,9 +1301,11 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 	implBoost := map[string]float64{}
 	testBoost := map[string]float64{}
 	seedParents := map[string][]string{}
+	credits := newQueryCredits(bmTerms)
+	pathCache := map[string]float64{}
 
 	scoreAll := func(applyGraph bool) {
-		bm := bm25Scores(hits, bmTerms)
+		bm := bm25ScoresCached(hits, bmTerms, credits)
 		var maxBM float64
 		for _, h := range hits {
 			if h.Node != nil && bm[h.Node.ID] > maxBM {
@@ -1281,7 +1315,15 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 		var maxPath float64
 		pathScore := make([]float64, len(hits))
 		for i, h := range hits {
-			pathScore[i] = directoryPrior(h.Node, bmTerms)
+			if h.Node != nil {
+				dir := filepath.Dir(h.Node.FilePath)
+				score, ok := pathCache[dir]
+				if !ok {
+					score = directoryPrior(h.Node, bmTerms)
+					pathCache[dir] = score
+				}
+				pathScore[i] = score
+			}
 			if pathScore[i] > maxPath {
 				maxPath = pathScore[i]
 			}
@@ -1437,7 +1479,7 @@ func rankWhere(ctx context.Context, store graph.Store, query string, res *Hybrid
 
 	// Phase 2: bounded 1-hop graph expansion from top-k non-test seeds (k <= 12).
 	added := expandWhereGraph(
-		ctx, store, query, hits, inHits, fileNodeByPath, ensure, opts,
+		ctx, store, query, hits, inHits, fileNodeByPath, ensure, opts, indexed,
 		defs, callers, asksCalls, allowTestExpand, skipsTests, asksImpl, asksFlow,
 		flowBoost, implBoost, testBoost, seedParents,
 	)
@@ -1481,6 +1523,7 @@ func expandWhereGraph(
 	fileNodeByPath map[string]*graph.Node,
 	ensure func(string) *graph.Node,
 	opts HybridOptions,
+	indexed bool,
 	defs, callers map[string]bool,
 	asksCalls, allowTestExpand, skipsTests, asksImpl, asksFlow bool,
 	flowBoost, implBoost, testBoost map[string]float64,
@@ -1833,7 +1876,24 @@ func expandWhereGraph(
 				checkedFiles[n.FilePath] = true
 				fileLookups++
 				fn := fileNodeByPath[n.FilePath]
-				if fn == nil {
+				if indexed {
+					// The old full scan assigned this map repeatedly, so the last
+					// visible file node wins. Matching-text candidates may omit it.
+					external := false
+					if fn != nil {
+						_, e := store.GetNode(ctx, fn.ID)
+						external = e != nil
+					}
+					if !external {
+						if fns, e := store.QueryNodes(ctx, graph.NodeFilter{FilePath: n.FilePath, Type: graph.NodeFile}); e == nil {
+							for _, f := range fns {
+								if winner, e := store.GetNode(ctx, f.ID); e == nil && winner != nil && winner.Type == graph.NodeFile && winner.FilePath == n.FilePath {
+									fn = winner
+								}
+							}
+						}
+					}
+				} else if fn == nil {
 					if fns, err := store.QueryNodes(ctx, graph.NodeFilter{FilePath: n.FilePath, Type: graph.NodeFile}); err == nil && len(fns) > 0 {
 						fn = fns[0]
 					}
@@ -2212,34 +2272,8 @@ func listHas(list, name string) bool {
 	return false
 }
 
-func prop(n *graph.Node, key string) string {
-	if n == nil || n.Properties == nil {
-		return ""
-	}
-	return n.Properties[key]
-}
-
 func whereAcceptForIntent(n *graph.Node, opts HybridOptions, allowTestFiles bool) bool {
-	if n == nil {
-		return false
-	}
-	switch n.Type {
-	case graph.NodeFunction, graph.NodeMethod, graph.NodeClass, graph.NodeStruct,
-		graph.NodeInterface, graph.NodeEnum, graph.NodeType_, graph.NodeConstant,
-		graph.NodeVariable, graph.NodeTestFunction, graph.NodeFile,
-		graph.NodeAPIEndpoint, graph.NodeService, graph.NodeDBModel:
-	case graph.NodeTestFile:
-		if !allowTestFiles {
-			return false
-		}
-	case graph.NodeDependency:
-		if prop(n, "kind") != "api_call" {
-			return false
-		}
-	default:
-		return false
-	}
-	return acceptNode(n, opts)
+	return layers.WhereEligible(n, allowTestFiles) && acceptNode(n, opts)
 }
 
 func isDeclType(t graph.NodeType) bool {

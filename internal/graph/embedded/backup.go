@@ -134,11 +134,26 @@ func MainBackupKey(key []byte, repo, scope string) bool {
 // RestoreMainRecords installs a verified snapshot into a fresh, unpublished
 // staging database. Failure must discard staging; it never mutates a live DB.
 func (s *BranchStore) RestoreMainRecords(ctx context.Context, read func(func([]byte, []byte) error) error) error {
+	if err := s.waitSearchWrites(ctx); err != nil {
+		return err
+	}
 	wb := s.db.NewWriteBatch()
 	defer wb.Cancel()
 	// Archives contain graph rows, not this process's derived lookup state.
 	// A fresh staging DB already has a schema marker from its initial open.
 	if err := wb.Delete([]byte(lookupSchemaKey)); err != nil {
+		return err
+	}
+	if err := wb.Delete([]byte(packageGroupSchemaKey)); err != nil {
+		return err
+	}
+	if err := wb.Delete([]byte(degreeSchemaKey)); err != nil {
+		return err
+	}
+	if err := wb.Delete([]byte(searchSchemaKey)); err != nil {
+		return err
+	}
+	if err := wb.Delete([]byte(searchProgressKey)); err != nil {
 		return err
 	}
 	err := read(func(k, v []byte) error {
@@ -159,5 +174,11 @@ func (s *BranchStore) RestoreMainRecords(ctx context.Context, read func(func([]b
 	if err := wb.Flush(); err != nil {
 		return err
 	}
-	return backfillLookups(s.db)
+	if err := backfillLookups(s.db); err != nil {
+		return err
+	}
+	if err := backfillPackageGroups(s.db); err != nil {
+		return err
+	}
+	return backfillSearchContext(ctx, s.db, nil)
 }

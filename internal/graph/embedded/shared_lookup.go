@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/dgraph-io/badger/v4"
+	"github.com/imyousuf/CodeEagle/internal/layers"
 	"github.com/imyousuf/CodeEagle/pkg/kit/graph"
 )
 
@@ -18,6 +19,11 @@ func sharedLookupKeys(key []byte, n *graph.Node) [][]byte {
 	}
 	owner := strings.TrimSuffix(parts[2], "\x00")
 	keys := lookupNodeKeys(parts[0], n)
+	for kind, values := range layers.SearchLookupValues(n) {
+		for _, value := range values {
+			keys = append(keys, fileIndexKey(lookupPrefix, parts[0], kind, value, n.ID))
+		}
+	}
 	for j := range keys {
 		keys[j] = append(keys[j], []byte(owner+"\x00")...)
 	}
@@ -56,6 +62,7 @@ func indexSharedMutation(txn *badger.Txn, key, value []byte, remove bool) error 
 }
 func backfillSharedLookups(db *badger.DB) error {
 	wb := db.NewWriteBatch()
+	wb.SetMaxPendingTxns(1)
 	defer wb.Cancel()
 	err := db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)

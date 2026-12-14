@@ -52,6 +52,9 @@ func (s *BranchStore) CleanupRetiredLayers(ctx context.Context, limit int) (int,
 	if limit <= 0 {
 		return 0, nil
 	}
+	if err := s.waitSearchWrites(ctx); err != nil {
+		return 0, err
+	}
 	limit = min(limit, 1024)
 	var scopes []string
 	err := s.db.View(func(txn *badger.Txn) error {

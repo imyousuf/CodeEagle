@@ -18,6 +18,9 @@ type fileMutation struct {
 }
 
 func (m fileMutation) apply(txn *badger.Txn) error {
+	if err := indexDegreeMutation(txn, m.key, m.value, m.remove); err != nil {
+		return err
+	}
 	if err := indexSharedMutation(txn, m.key, m.value, m.remove); err != nil {
 		return err
 	}
@@ -45,6 +48,9 @@ func (s *BranchStore) ReplaceFile(ctx context.Context, path string, nodes []*gra
 // ReplaceFileWithReferences atomically replaces graph data and parser evidence
 // using the same generations, notification and oversized-file policy as ReplaceFile.
 func (s *BranchStore) ReplaceFileWithReferences(ctx context.Context, path string, nodes []*graph.Node, edges []*graph.Edge, references []FileIndexEntry) error {
+	if err := s.waitSearchWrites(ctx); err != nil {
+		return err
+	}
 	for {
 		err := s.replaceFileOnce(ctx, path, nodes, edges, references...)
 		if !errors.Is(err, badger.ErrConflict) {
